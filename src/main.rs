@@ -154,7 +154,12 @@ impl App {
             }
             HoverId::DevicesRow => self.state.set_view(View::Devices),
             HoverId::NotifBtn => self.state.set_view(View::Notifications),
-            HoverId::SettingsBtn => self.state.set_view(View::GlassLive),
+            HoverId::SettingsBtn => system::SystemBackend::open_system_settings(),
+            HoverId::MediaPrev => system::SystemBackend::media_prev(),
+            HoverId::MediaPlayPause => system::SystemBackend::media_play_pause(),
+            HoverId::MediaNext => system::SystemBackend::media_next(),
+            HoverId::ProjectBtn => system::SystemBackend::open_project(),
+            HoverId::AccessibilityBtn => system::SystemBackend::open_accessibility(),
             HoverId::PhoneBtn => {
                 system::SystemBackend::open_phone_link();
                 self.state

@@ -589,6 +589,21 @@ impl Renderer {
             self.hits.push(HitTarget { rect, id: HoverId::Quick(*idx) });
         }
 
+        // 8th slot right beside Live Captions: Accessibility (opens Windows Accessibility)
+        {
+            let rx = x1;
+            let ry = y + 3.0 * 39.0;
+            let hovered = state.hovered == HoverId::AccessibilityBtn;
+            let rect = RectF { x: rx - 4.0, y: ry, w: col_w + 8.0, h: 35.0 };
+            if hovered {
+                self.fill_round_rect(pixmap, rect.x, rect.y, rect.w, rect.h, 7.0, with_alpha(pal.hover_bg, alpha), scale);
+            }
+            draw_icon(pixmap, Icon::Accessibility, rx * scale, (ry + 7.5) * scale, 20.0 * scale, with_alpha(pal.ink, 0.90 * alpha));
+            self.draw_text(pixmap, "Accessibility", rx + 30.0, ry + 10.5, 13.0, false, with_alpha(pal.ink, alpha), scale);
+            draw_icon(pixmap, Icon::ChevronRight, (rx + col_w - 14.0) * scale, (ry + 9.5) * scale, 16.0 * scale, with_alpha(pal.dim, alpha));
+            self.hits.push(HitTarget { rect, id: HoverId::AccessibilityBtn });
+        }
+
         y += 4.0 * 39.0 + 10.0;
         self.draw_divider(pixmap, x0, y, inner_w, pal, scale, alpha);
         y += 14.0;
@@ -696,15 +711,40 @@ impl Renderer {
 
         y += 72.0;
 
-        // --- 5. FOOTER: Devices row ---
-        let dev_rect = RectF { x: x0 - 4.0, y, w: inner_w + 8.0, h: 40.0 };
+        // --- 5. FOOTER: Devices + Project + Media Controls (Prev / Play-Pause / Next) ---
+        let dev_rect = RectF { x: x0 - 4.0, y, w: 122.0, h: 40.0 };
         if state.hovered == HoverId::DevicesRow {
             self.fill_round_rect(pixmap, dev_rect.x, dev_rect.y, dev_rect.w, dev_rect.h, 9.0, with_alpha(pal.hover_bg, alpha), scale);
         }
         draw_icon(pixmap, Icon::Gamepad, x0 * scale, (y + 9.0) * scale, 22.0 * scale, with_alpha(pal.ink, 0.90 * alpha));
-        self.draw_text(pixmap, "Devices", x0 + 34.0, y + 12.0, 14.0, false, with_alpha(pal.ink, alpha), scale);
-        draw_icon(pixmap, Icon::ChevronRight, (x0 + inner_w - 16.0) * scale, (y + 11.0) * scale, 18.0 * scale, with_alpha(pal.dim, alpha));
+        self.draw_text(pixmap, "Devices", x0 + 32.0, y + 12.0, 13.5, false, with_alpha(pal.ink, alpha), scale);
+        draw_icon(pixmap, Icon::ChevronRight, (x0 + 96.0) * scale, (y + 11.0) * scale, 16.0 * scale, with_alpha(pal.dim, alpha));
         self.hits.push(HitTarget { rect: dev_rect, id: HoverId::DevicesRow });
+
+        let proj_rect = RectF { x: x0 + 128.0, y, w: 112.0, h: 40.0 };
+        if state.hovered == HoverId::ProjectBtn {
+            self.fill_round_rect(pixmap, proj_rect.x, proj_rect.y, proj_rect.w, proj_rect.h, 9.0, with_alpha(pal.hover_bg, alpha), scale);
+        }
+        draw_icon(pixmap, Icon::Project, (x0 + 136.0) * scale, (y + 10.0) * scale, 20.0 * scale, with_alpha(pal.ink, 0.90 * alpha));
+        self.draw_text(pixmap, "Project", x0 + 164.0, y + 12.0, 13.5, false, with_alpha(pal.ink, alpha), scale);
+        self.hits.push(HitTarget { rect: proj_rect, id: HoverId::ProjectBtn });
+
+        // Compact real Media transport buttons (Prev / Play-Pause / Next)
+        let media_x = x0 + inner_w - 114.0;
+        self.fill_round_rect(pixmap, media_x - 4.0, y + 4.0, 118.0, 32.0, 10.0, with_alpha(pal.card_bg, alpha), scale);
+        for (i, (icon, id)) in [
+            (Icon::MediaPrev, HoverId::MediaPrev),
+            (Icon::MediaPlayPause, HoverId::MediaPlayPause),
+            (Icon::MediaNext, HoverId::MediaNext),
+        ].iter().enumerate() {
+            let bx = media_x + i as f32 * 38.0;
+            let brect = RectF { x: bx, y: y + 4.0, w: 34.0, h: 32.0 };
+            if state.hovered == *id {
+                self.fill_round_rect(pixmap, brect.x, brect.y, brect.w, brect.h, 8.0, with_alpha(pal.hover_bg, alpha), scale);
+            }
+            draw_icon(pixmap, *icon, (bx + 8.0) * scale, (y + 11.0) * scale, 18.0 * scale, with_alpha(pal.ink, 0.92 * alpha));
+            self.hits.push(HitTarget { rect: brect, id: *id });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

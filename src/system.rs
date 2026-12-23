@@ -583,6 +583,68 @@ impl SystemBackend {
             });
         }
     }
+
+    pub fn open_accessibility() {
+        #[cfg(target_os = "windows")]
+        {
+            std::thread::spawn(|| {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("cmd")
+                    .creation_flags(0x0800_0000)
+                    .args(["/C", "start", "", "ms-settings:easeofaccess"])
+                    .spawn();
+            });
+        }
+    }
+
+    pub fn open_project() {
+        #[cfg(target_os = "windows")]
+        {
+            std::thread::spawn(|| {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("DisplaySwitch.exe")
+                    .creation_flags(0x0800_0000)
+                    .spawn();
+            });
+        }
+    }
+
+    pub fn media_key(vk: u8) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            extern "system" {
+                fn keybd_event(b_vk: u8, b_scan: u8, dw_flags: u32, dw_extra_info: usize);
+            }
+            const KEYEVENTF_KEYUP: u32 = 0x0002;
+            keybd_event(vk, 0, 0, 0);
+            keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let cmd = match vk {
+                0xB1 => "previous",
+                0xB0 => "next",
+                _ => "play-pause",
+            };
+            std::thread::spawn(move || {
+                let _ = Command::new("playerctl").arg(cmd).output();
+            });
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let _ = vk;
+    }
+
+    pub fn media_prev() {
+        Self::media_key(0xB1); // VK_MEDIA_PREV_TRACK
+    }
+
+    pub fn media_play_pause() {
+        Self::media_key(0xB3); // VK_MEDIA_PLAY_PAUSE
+    }
+
+    pub fn media_next() {
+        Self::media_key(0xB0); // VK_MEDIA_NEXT_TRACK
+    }
 }
 
 #[cfg(target_os = "windows")]

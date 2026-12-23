@@ -54,6 +54,11 @@ pub enum HoverId {
     SubItem(usize),
     SkinChoice(usize),
     ThemeChoice(usize),
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
+    ProjectBtn,
+    AccessibilityBtn,
 }
 
 #[derive(Clone, Copy, Debug)]

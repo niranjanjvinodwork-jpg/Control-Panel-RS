@@ -28,6 +28,11 @@ pub enum Icon {
     Refresh,
     Mic,
     Drives,
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
+    Project,
+    Accessibility,
 }
 
 fn fill_paint(color: Color) -> Paint<'static> {
@@ -475,6 +480,78 @@ pub fn draw_icon(pixmap: &mut Pixmap, icon: Icon, x: f32, y: f32, size: f32, col
             pb.line_to(10.5, 12.0);
             pb.move_to(17.8, 12.0);
             pb.line_to(18.2, 12.0);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke_style(1.9), tf, None);
+            }
+        }
+        Icon::MediaPrev => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(5.5, 6.0);
+            pb.line_to(7.5, 6.0);
+            pb.line_to(7.5, 18.0);
+            pb.line_to(5.5, 18.0);
+            pb.close();
+            pb.move_to(18.0, 6.0);
+            pb.line_to(9.5, 12.0);
+            pb.line_to(18.0, 18.0);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                pixmap.fill_path(&path, &paint, FillRule::Winding, tf, None);
+            }
+        }
+        Icon::MediaPlayPause => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(5.0, 5.5);
+            pb.line_to(12.5, 12.0);
+            pb.line_to(5.0, 18.5);
+            pb.close();
+            pb.push_rect(tiny_skia::Rect::from_xywh(14.5, 6.0, 2.4, 12.0).unwrap());
+            pb.push_rect(tiny_skia::Rect::from_xywh(18.4, 6.0, 2.4, 12.0).unwrap());
+            if let Some(path) = pb.finish() {
+                pixmap.fill_path(&path, &paint, FillRule::Winding, tf, None);
+            }
+        }
+        Icon::MediaNext => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(6.0, 6.0);
+            pb.line_to(14.5, 12.0);
+            pb.line_to(6.0, 18.0);
+            pb.close();
+            pb.move_to(16.5, 6.0);
+            pb.line_to(18.5, 6.0);
+            pb.line_to(18.5, 18.0);
+            pb.line_to(16.5, 18.0);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                pixmap.fill_path(&path, &paint, FillRule::Winding, tf, None);
+            }
+        }
+        Icon::Project => {
+            let mut pb = PathBuilder::new();
+            rounded_rect_path(&mut pb, 3.0, 5.5, 13.0, 9.5, 2.0);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke_style(1.8), tf, None);
+            }
+            let mut pb = PathBuilder::new();
+            rounded_rect_path(&mut pb, 9.5, 10.0, 11.5, 8.5, 2.0);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke_style(1.8), tf, None);
+            }
+        }
+        Icon::Accessibility => {
+            let mut pb = PathBuilder::new();
+            pb.push_circle(12.0, 5.2, 2.1);
+            if let Some(path) = pb.finish() {
+                pixmap.fill_path(&path, &paint, FillRule::Winding, tf, None);
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(5.0, 9.4);
+            pb.line_to(19.0, 9.4);
+            pb.move_to(12.0, 9.4);
+            pb.line_to(12.0, 14.5);
+            pb.line_to(8.0, 20.5);
+            pb.move_to(12.0, 14.5);
+            pb.line_to(16.0, 20.5);
             if let Some(path) = pb.finish() {
                 pixmap.stroke_path(&path, &paint, &stroke_style(1.9), tf, None);
             }
