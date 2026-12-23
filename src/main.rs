@@ -275,6 +275,9 @@ impl ApplicationHandler for App {
 
         let context = Context::new(window.clone()).expect("Failed to create softbuffer context");
         let surface = Surface::new(&context, window.clone()).expect("Failed to create surface");
+        window.set_visible(true);
+        window.focus_window();
+        window.request_redraw();
         self.window = Some(window);
         self.surface = Some(surface);
     }

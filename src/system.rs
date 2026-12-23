@@ -93,7 +93,7 @@ impl SystemBackend {
         }
     }
 
-    /// Refresh CPU, memory, battery, and GPU telemetry using native OS APIs (zero subprocess overhead).
+    /// Refresh CPU, memory, battery, and GPU telemetry using fast native OS APIs.
     pub fn refresh(&mut self) {
         #[cfg(target_os = "linux")]
         {
@@ -188,7 +188,6 @@ impl SystemBackend {
             use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
             use windows::Win32::System::Threading::GetSystemTimes;
 
-            // 1. Battery
             let mut sps = SYSTEM_POWER_STATUS::default();
             if GetSystemPowerStatus(&mut sps).is_ok() {
                 if sps.BatteryLifePercent <= 100 {
@@ -197,7 +196,6 @@ impl SystemBackend {
                 self.telemetry.battery_charging = sps.ACLineStatus == 1 || (sps.BatteryFlag & 8) != 0;
             }
 
-            // 2. Memory
             let mut ms = MEMORYSTATUSEX {
                 dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
                 ..Default::default()
@@ -209,7 +207,6 @@ impl SystemBackend {
                 self.telemetry.mem_pct = ms.dwMemoryLoad.min(100) as u8;
             }
 
-            // 3. CPU
             let ft_to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
             let mut idle = FILETIME::default();
             let mut kernel = FILETIME::default();
@@ -229,11 +226,15 @@ impl SystemBackend {
         }
     }
 
-    /// Read current master audio volume (0..100) and mute state in real time.
+    /// Read current master audio volume (0..100) and mute state in a safe thread.
     pub fn read_audio() -> Option<(u8, bool)> {
         #[cfg(target_os = "windows")]
-        unsafe {
-            return win_audio::get_volume_and_mute();
+        {
+            // Spawn on a fresh MTA worker thread so we NEVER collide with winit's STA UI thread COM mode
+            std::thread::spawn(|| unsafe { win_audio::get_volume_and_mute() })
+                .join()
+                .ok()
+                .flatten()
         }
         #[cfg(target_os = "linux")]
         {
@@ -242,26 +243,20 @@ impl SystemBackend {
                 .output()
                 .ok()?;
             let text = String::from_utf8_lossy(&out.stdout);
-            // Format: "Volume: 0.66 [MUTED]"
             let muted = text.contains("MUTED");
-            let val = text
-                .split_whitespace()
-                .nth(1)?
-                .parse::<f32>()
-                .ok()?;
+            let val = text.split_whitespace().nth(1)?.parse::<f32>().ok()?;
             Some(((val * 100.0).round().clamp(0.0, 100.0) as u8, muted))
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         None
     }
 
-    /// Read current screen brightness (0..100) in real time.
+    /// Read current screen brightness (0..100) without blocking UI startup.
     pub fn read_brightness() -> Option<u8> {
         #[cfg(target_os = "linux")]
         {
             let out = Command::new("brightnessctl").args(["-m"]).output().ok()?;
             let text = String::from_utf8_lossy(&out.stdout);
-            // Format: device,class,cur,pct%,max
             let pct_field = text.split(',').nth(3)?;
             pct_field.trim_end_matches('%').parse::<u8>().ok()
         }
@@ -276,7 +271,10 @@ impl SystemBackend {
     pub fn set_volume(pct: u8) {
         #[cfg(target_os = "windows")]
         {
-            let _ = unsafe { win_audio::set_volume(pct.min(100)) };
+            let v = pct.min(100);
+            std::thread::spawn(move || unsafe {
+                let _ = win_audio::set_volume(v);
+            });
         }
         #[cfg(target_os = "linux")]
         {
@@ -297,7 +295,9 @@ impl SystemBackend {
     pub fn set_muted(muted: bool) {
         #[cfg(target_os = "windows")]
         {
-            let _ = unsafe { win_audio::set_mute(muted) };
+            std::thread::spawn(move || unsafe {
+                let _ = win_audio::set_mute(muted);
+            });
         }
         #[cfg(target_os = "linux")]
         {
@@ -397,15 +397,17 @@ mod win_audio {
 
 #[cfg(target_os = "windows")]
 mod win_brightness {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     pub fn get_brightness() -> Option<u8> {
         let out = Command::new("powershell")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
                 "-Command",
                 "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1).CurrentBrightness",
             ])
@@ -421,28 +423,31 @@ mod win_brightness {
             pct.clamp(5, 100)
         );
         let _ = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
             .output();
     }
 }
 
-/// Apply native Windows taskbar-anchored bottom-right position, always-on-top, and rounded window region.
+/// Anchor panel to bottom-right right above the Windows taskbar with safe rounded corners.
 #[cfg(target_os = "windows")]
 pub fn configure_windows_panel(hwnd_raw: isize, width_px: i32, height_px: i32, radius_px: i32) {
+    if width_px <= 0 || height_px <= 0 {
+        return;
+    }
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     };
     use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
     use windows::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, SystemParametersInfoW, HWND_TOPMOST, SPI_GETWORKAREA, SWP_NOACTIVATE,
+        SetForegroundWindow, SetWindowPos, SystemParametersInfoW, HWND_TOPMOST, SPI_GETWORKAREA,
         SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     };
 
     unsafe {
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
 
-        // 1. Anchor to bottom-right right above the Windows taskbar (like native Quick Settings)
         let mut work = RECT::default();
         if SystemParametersInfoW(
             SPI_GETWORKAREA,
@@ -453,20 +458,12 @@ pub fn configure_windows_panel(hwnd_raw: isize, width_px: i32, height_px: i32, r
         .is_ok()
         {
             let margin = 12;
-            let x = work.right - width_px - margin;
-            let y = work.bottom - height_px - margin;
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                width_px,
-                height_px,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            let x = (work.right - width_px - margin).max(work.left);
+            let y = (work.bottom - height_px - margin).max(work.top);
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, width_px, height_px, SWP_SHOWWINDOW);
+            let _ = SetForegroundWindow(hwnd);
         }
 
-        // 2. Native Windows 11 rounded corners + exact rounded clip region (removes rectangular border box!)
         let pref = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -474,7 +471,9 @@ pub fn configure_windows_panel(hwnd_raw: isize, width_px: i32, height_px: i32, r
             &pref as *const _ as *const core::ffi::c_void,
             std::mem::size_of_val(&pref) as u32,
         );
-        let rgn = CreateRoundRectRgn(0, 0, width_px + 1, height_px + 1, radius_px * 2, radius_px * 2);
-        let _ = SetWindowRgn(hwnd, rgn, true);
+        if radius_px > 0 {
+            let rgn = CreateRoundRectRgn(0, 0, width_px + 1, height_px + 1, radius_px * 2, radius_px * 2);
+            let _ = SetWindowRgn(hwnd, rgn, true);
+        }
     }
 }

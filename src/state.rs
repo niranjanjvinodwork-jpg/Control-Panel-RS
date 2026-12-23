@@ -201,13 +201,10 @@ impl AppState {
             gpu_hist.push_back((sys.telemetry.gpu_pct as f32 + wave * 0.4).clamp(1.0, 98.0));
         }
 
-        // Read initial live volume/mute immediately on startup
-        let (volume, muted) = SystemBackend::read_audio()
-            .map(|(v, m)| (v as f32, m))
-            .unwrap_or((66.0, false));
-        let brightness = SystemBackend::read_brightness()
-            .map(|b| b as f32)
-            .unwrap_or(75.0);
+        // Initialize instantly so the window opens immediately with zero blocking!
+        // Real-time audio & brightness sync kicks in asynchronously right after startup.
+        let (volume, muted) = (66.0_f32, false);
+        let brightness = 75.0_f32;
 
         Self {
             view: View::Controls,
