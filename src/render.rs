@@ -10,9 +10,9 @@ use tiny_skia::{
 use crate::icons::{draw_battery_cell, draw_icon, rounded_rect_path, Icon};
 use crate::state::{AppState, HoverId, PowerMode, View};
 use crate::theme::{
-    ease_horizon, lerp, lerp_color, rgba, with_alpha, Palette, BODY_PAD_X, COL_GAP, METER_TICKS,
-    METER_TICKS_SOUND, PANEL_H_CONTROLS, PANEL_RADIUS, PANEL_W, SWITCH_H, SWITCH_KNOB, SWITCH_W,
-    TAB_BAR_H,
+    ease_horizon, lerp, lerp_color, rgba, with_alpha, GlassTheme, Palette, Skin, BODY_PAD_X,
+    COL_GAP, METER_TICKS, METER_TICKS_SOUND, PANEL_H_CONTROLS, PANEL_RADIUS, PANEL_W, SWITCH_H,
+    SWITCH_KNOB, SWITCH_W, TAB_BAR_H,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -99,27 +99,17 @@ impl Renderer {
         let w = pixmap.width() as f32 / scale;
         let h = pixmap.height() as f32 / scale;
 
-        let dark_t = state.anim_dark.current;
-        let light_pal = Palette::light();
-        let dark_pal = Palette::dark();
-        let pal = blend_palette(&light_pal, &dark_pal, dark_t);
+        let pal = state.theme.palette();
 
-        // Panel dimensions & centering inside window margin
-        let panel_h = match state.view {
-            View::Controls => PANEL_H_CONTROLS,
-            View::Today => 510.0,
-            View::Sound => 520.0,
-            View::Battery => 490.0,
-            View::Hardware => 480.0,
-            _ => 420.0,
-        };
-        let px = ((w - PANEL_W) * 0.5).round();
-        let py = ((h - panel_h) * 0.5).round().max(12.0);
-        self.panel_rect = RectF { x: px, y: py, w: PANEL_W, h: panel_h };
+        // Fill window edge-to-edge with zero rectangular outer box margin
+        let px = 0.0_f32;
+        let py = 0.0_f32;
+        let panel_w = w;
+        let panel_h = h;
+        self.panel_rect = RectF { x: px, y: py, w: panel_w, h: panel_h };
 
-        // Clear full window with subtle transparent/desktop backdrop so frosted glass reads accurately
         pixmap.fill(Color::TRANSPARENT);
-        self.draw_desktop_backdrop(pixmap, w, h, state, dark_t, scale);
+        self.draw_desktop_backdrop(pixmap, w, h, state, scale);
 
         // Panel unfold animation (`0.26s`, cubic-bezier(0.2, 0.78, 0.22, 1))
         let open_elapsed = now.duration_since(state.open_at).as_secs_f32();
@@ -127,18 +117,14 @@ impl Renderer {
         let alpha_mult = open_t;
         let panel_dy = (1.0 - open_t) * -6.0;
 
-        // Draw layered soft drop shadow
-        self.draw_shadow(pixmap, px, py + panel_dy, PANEL_W, panel_h, PANEL_RADIUS, pal.outer_shadow, scale, alpha_mult);
+        // Draw frosted glass panel surface flush to window bounds
+        self.draw_glass_panel(pixmap, px, py + panel_dy, panel_w, panel_h, PANEL_RADIUS, &pal, state, scale, alpha_mult);
 
-        // Draw frosted glass panel surface
-        self.draw_glass_panel(pixmap, px, py + panel_dy, PANEL_W, panel_h, PANEL_RADIUS, &pal, state, dark_t, scale, alpha_mult);
-
-        // Work with unscaled logical coordinates via a helper offset
         let ox = px;
         let oy = py + panel_dy;
 
         // Header tabs (`.h-tabs`)
-        self.draw_tab_bar(pixmap, ox, oy, PANEL_W, state, &pal, scale, alpha_mult);
+        self.draw_tab_bar(pixmap, ox, oy, panel_w, state, &pal, scale, alpha_mult);
 
         // Sub-view roll transition (`0.22s`, translateY 6px -> 0)
         let view_elapsed = now.duration_since(state.view_changed_at).as_secs_f32();
@@ -147,7 +133,12 @@ impl Renderer {
         let body_alpha = alpha_mult * lerp(0.25, 1.0, view_t);
 
         match state.view {
-            View::Controls => self.draw_controls_view(pixmap, ox, body_y, state, &pal, scale, body_alpha, now),
+            View::Controls => match state.skin {
+                Skin::Horizon => self.draw_controls_view(pixmap, ox, body_y, state, &pal, scale, body_alpha, now),
+                Skin::Classic => self.draw_classic_controls(pixmap, ox, body_y, state, &pal, scale, body_alpha),
+                Skin::Aurora => self.draw_aurora_controls(pixmap, ox, body_y, state, &pal, scale, body_alpha),
+                Skin::Deck => self.draw_deck_controls(pixmap, ox, body_y, state, &pal, scale, body_alpha),
+            },
             View::Wifi => self.draw_wifi_view(pixmap, ox, body_y, state, &pal, scale, body_alpha),
             View::Bluetooth => self.draw_bluetooth_view(pixmap, ox, body_y, state, &pal, scale, body_alpha),
             View::Display => self.draw_display_view(pixmap, ox, body_y, state, &pal, scale, body_alpha),
@@ -163,7 +154,7 @@ impl Renderer {
         // Subtle Night Light warm overlay if enabled
         if state.night_light {
             let mut pb = PathBuilder::new();
-            rounded_rect_path(&mut pb, ox, oy, PANEL_W, panel_h, PANEL_RADIUS);
+            rounded_rect_path(&mut pb, ox, oy, panel_w, panel_h, PANEL_RADIUS);
             if let Some(path) = pb.finish() {
                 let mut p = Paint::default();
                 p.set_color(rgba(255, 168, 76, 0.08 * alpha_mult));
@@ -179,14 +170,10 @@ impl Renderer {
         w: f32,
         h: f32,
         state: &AppState,
-        dark_t: f32,
         scale: f32,
     ) {
         let tf = Transform::from_scale(scale, scale);
-        // Daylight sky-to-lake gradient matching Glassline's hero wallpaper, blended with Alaskan Aurora in dark mode
-        let top = lerp_color(rgba(220, 236, 250, 1.0), rgba(10, 20, 36, 1.0), dark_t);
-        let mid = lerp_color(rgba(190, 212, 232, 1.0), rgba(18, 42, 62, 1.0), dark_t);
-        let bot = lerp_color(rgba(96, 134, 152, 1.0), rgba(12, 26, 44, 1.0), dark_t);
+        let (top, mid, bot, glow_color, glow2) = state.theme.backdrop_colors();
 
         let mut pb = PathBuilder::new();
         pb.push_rect(Rect::from_xywh(0.0, 0.0, w, h).unwrap());
@@ -208,16 +195,14 @@ impl Renderer {
             }
         }
 
-        // Soft rolling hills / aurora glow behind glass so the frost looks lush and dimensional
-        let dim = 1.0 - (1.0 - state.brightness / 100.0) * 0.35;
-        let glow_color = lerp_color(rgba(128, 158, 92, 0.42), rgba(56, 214, 158, 0.24), dark_t);
+        let dim = 1.0 - (1.0 - state.brightness / 100.0) * 0.32;
         let mut pb = PathBuilder::new();
-        pb.push_circle(w * 0.72, h * 0.68, w * 0.48);
+        pb.push_circle(w * 0.72, h * 0.68, w * 0.56);
         if let Some(path) = pb.finish() {
             if let Some(shader) = RadialGradient::new(
                 Point::from_xy(w * 0.72, h * 0.68),
                 Point::from_xy(w * 0.72, h * 0.68),
-                w * 0.48,
+                w * 0.56,
                 vec![
                     GradientStop::new(0.0, glow_color),
                     GradientStop::new(1.0, rgba(0, 0, 0, 0.0)),
@@ -231,15 +216,13 @@ impl Renderer {
             }
         }
 
-        // Second subtle accent bloom
-        let glow2 = lerp_color(rgba(235, 246, 255, 0.55), rgba(88, 130, 232, 0.22), dark_t);
         let mut pb = PathBuilder::new();
-        pb.push_circle(w * 0.25, h * 0.25, w * 0.42);
+        pb.push_circle(w * 0.25, h * 0.22, w * 0.48);
         if let Some(path) = pb.finish() {
             if let Some(shader) = RadialGradient::new(
-                Point::from_xy(w * 0.25, h * 0.25),
-                Point::from_xy(w * 0.25, h * 0.25),
-                w * 0.42,
+                Point::from_xy(w * 0.25, h * 0.22),
+                Point::from_xy(w * 0.25, h * 0.22),
+                w * 0.48,
                 vec![
                     GradientStop::new(0.0, glow2),
                     GradientStop::new(1.0, rgba(0, 0, 0, 0.0)),
@@ -258,44 +241,13 @@ impl Renderer {
             pb.push_rect(Rect::from_xywh(0.0, 0.0, w, h).unwrap());
             if let Some(path) = pb.finish() {
                 let mut p = Paint::default();
-                p.set_color(rgba(0, 0, 0, (1.0 - dim).clamp(0.0, 0.5)));
+                p.set_color(rgba(0, 0, 0, (1.0 - dim).clamp(0.0, 0.45)));
                 pixmap.fill_path(&path, &p, FillRule::Winding, tf, None);
             }
         }
     }
 
-    fn draw_shadow(
-        &self,
-        pixmap: &mut Pixmap,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        r: f32,
-        color: Color,
-        scale: f32,
-        alpha_mult: f32,
-    ) {
-        let tf = Transform::from_scale(scale, scale);
-        for (expand, dy, a) in [(16.0, 12.0, 0.20), (8.0, 7.0, 0.28), (3.0, 3.0, 0.36)] {
-            let mut pb = PathBuilder::new();
-            rounded_rect_path(
-                &mut pb,
-                x - expand * 0.5,
-                y - expand * 0.25 + dy,
-                w + expand,
-                h + expand * 0.6,
-                r + expand * 0.35,
-            );
-            if let Some(path) = pb.finish() {
-                let mut p = Paint::default();
-                p.set_color(with_alpha(color, a * alpha_mult));
-                p.anti_alias = true;
-                pixmap.fill_path(&path, &p, FillRule::Winding, tf, None);
-            }
-        }
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn draw_glass_panel(
         &self,
         pixmap: &mut Pixmap,
@@ -305,20 +257,22 @@ impl Renderer {
         h: f32,
         r: f32,
         pal: &Palette,
-        _state: &AppState,
-        dark_t: f32,
+        state: &AppState,
         scale: f32,
         alpha_mult: f32,
     ) {
         let tf = Transform::from_scale(scale, scale);
 
-        // Main glass fill with subtle top-to-bottom frost luminance gradient
         let mut pb = PathBuilder::new();
         rounded_rect_path(&mut pb, x, y, w, h, r);
         if let Some(path) = pb.finish() {
-            let top_tint = with_alpha(pal.glass_tint, alpha_mult * 1.12);
+            let top_tint = with_alpha(pal.glass_tint, alpha_mult * 1.10);
             let bot_tint = with_alpha(
-                lerp_color(rgba(218, 232, 236, 0.58), rgba(14, 24, 38, 0.78), dark_t),
+                if state.theme.is_dark() {
+                    rgba(12, 20, 34, 0.80)
+                } else {
+                    rgba(218, 232, 238, 0.62)
+                },
                 alpha_mult,
             );
             if let Some(shader) = LinearGradient::new(
@@ -338,11 +292,10 @@ impl Renderer {
                 pixmap.fill_path(&path, &p, FillRule::Winding, tf, None);
             }
 
-            // Inner specular frost rim (`inset 0 0 0 1px #ffffff4a`)
             let mut stroke_paint = Paint::default();
             stroke_paint.set_color(with_alpha(pal.glass_inner_border, alpha_mult));
             stroke_paint.anti_alias = true;
-            let st = Stroke { width: 1.25, ..Stroke::default() };
+            let st = Stroke { width: 1.5, ..Stroke::default() };
             pixmap.stroke_path(&path, &stroke_paint, &st, tf, None);
         }
     }
@@ -954,6 +907,386 @@ impl Renderer {
         y + 44.0
     }
 
+    // --- ADDITIONAL GLASSLINE SKINS: CLASSIC, AURORA, DECK ---
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pill_slider(
+        &self,
+        pixmap: &mut Pixmap,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        value: f32,
+        muted: bool,
+        pal: &Palette,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let r = h * 0.5;
+        self.fill_round_rect(pixmap, x, y, w, h, r, with_alpha(pal.track, alpha * 0.85), scale);
+        let fill_w = (w * value.clamp(0.0, 1.0)).max(h);
+        let fill_c = if muted { with_alpha(pal.dim, 0.55) } else { pal.switch_on };
+        self.fill_round_rect(pixmap, x, y, fill_w.min(w), h, r, with_alpha(fill_c, alpha), scale);
+        // Inner thumb dot
+        let kx = (x + fill_w - h + 4.0).clamp(x + 4.0, x + w - h + 4.0);
+        self.fill_round_rect(pixmap, kx, y + 4.0, h - 8.0, h - 8.0, (h - 8.0) * 0.5, with_alpha(pal.switch_knob, alpha), scale);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_ring_gauge(
+        &mut self,
+        pixmap: &mut Pixmap,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        pct: f32,
+        color: Color,
+        val_str: &str,
+        label: &str,
+        pal: &Palette,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let tf = Transform::from_scale(scale, scale);
+        // Track circle
+        let mut pb = PathBuilder::new();
+        pb.push_circle(cx, cy, r);
+        if let Some(path) = pb.finish() {
+            let mut p = Paint::default();
+            p.set_color(with_alpha(pal.track, alpha));
+            p.anti_alias = true;
+            pixmap.stroke_path(&path, &p, &Stroke { width: 5.5, ..Stroke::default() }, tf, None);
+        }
+        // Progress arc
+        let sweep = (pct.clamp(0.0, 100.0) / 100.0) * 359.0;
+        let mut pb = PathBuilder::new();
+        let start = -90.0_f32.to_radians();
+        let end = (-90.0 + sweep).to_radians();
+        for i in 0..=36 {
+            let a = start + (end - start) * (i as f32 / 36.0);
+            let px = cx + a.cos() * r;
+            let py = cy + a.sin() * r;
+            if i == 0 {
+                pb.move_to(px, py);
+            } else {
+                pb.line_to(px, py);
+            }
+        }
+        if let Some(path) = pb.finish() {
+            let mut p = Paint::default();
+            p.set_color(with_alpha(color, alpha));
+            p.anti_alias = true;
+            pixmap.stroke_path(&path, &p, &Stroke { width: 5.5, line_cap: LineCap::Round, ..Stroke::default() }, tf, None);
+        }
+        self.draw_text_center(pixmap, val_str, cx, cy - 8.0, 13.0, true, with_alpha(pal.ink, alpha), scale);
+        self.draw_text_center(pixmap, label, cx, cy + r + 10.0, 11.5, false, with_alpha(pal.dim, alpha), scale);
+    }
+
+    fn draw_classic_controls(
+        &mut self,
+        pixmap: &mut Pixmap,
+        ox: f32,
+        body_y: f32,
+        state: &AppState,
+        pal: &Palette,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let x0 = ox + BODY_PAD_X;
+        let inner_w = PANEL_W - BODY_PAD_X * 2.0;
+        let half = (inner_w - 14.0) * 0.5;
+        let mut y = body_y + 14.0;
+
+        // 2x radio cards with blue circle icons
+        for (i, (icon, title, sub, on, sw_id, row_id)) in [
+            (Icon::Wifi, "Wi-Fi", if state.wifi_on { state.wifi_name.as_str() } else { "Off" }, state.wifi_on, HoverId::WifiSwitch, HoverId::WifiRow),
+            (Icon::Bluetooth, "Bluetooth", if state.bt_on { "1 connected" } else { "Off" }, state.bt_on, HoverId::BtSwitch, HoverId::BtRow),
+        ].iter().enumerate() {
+            let cx = x0 + i as f32 * (half + 14.0);
+            self.fill_round_rect(pixmap, cx, y, half, 66.0, 18.0, with_alpha(pal.card_bg, alpha), scale);
+            let circ_c = if *on { pal.classic_blue } else { pal.track };
+            self.fill_round_rect(pixmap, cx + 14.0, y + 14.0, 38.0, 38.0, 19.0, with_alpha(circ_c, alpha), scale);
+            draw_icon(pixmap, *icon, (cx + 23.0) * scale, (y + 23.0) * scale, 20.0 * scale, rgba(255, 255, 255, if *on { 1.0 } else { 0.65 } * alpha));
+            self.draw_text(pixmap, title, cx + 62.0, y + 16.0, 14.0, true, with_alpha(pal.ink, alpha), scale);
+            self.draw_text(pixmap, sub, cx + 62.0, y + 36.0, 11.5, false, with_alpha(pal.dim, alpha), scale);
+            self.hits.push(HitTarget { rect: RectF { x: cx + 10.0, y: y + 10.0, w: 46.0, h: 46.0 }, id: *sw_id });
+            self.hits.push(HitTarget { rect: RectF { x: cx + 56.0, y, w: half - 56.0, h: 66.0 }, id: *row_id });
+        }
+
+        y += 82.0;
+
+        // Brightness & Sound pill slider cards
+        self.fill_round_rect(pixmap, x0, y, inner_w, 64.0, 18.0, with_alpha(pal.card_bg, alpha), scale);
+        self.draw_text(pixmap, "Brightness", x0 + 16.0, y + 10.0, 12.5, true, with_alpha(pal.ink, alpha), scale);
+        self.draw_text_right(pixmap, &format!("{}%", state.brightness.round() as u32), x0 + inner_w - 16.0, y + 10.0, 12.0, false, with_alpha(pal.dim, alpha), scale);
+        self.brightness_slider_rect = RectF { x: x0 + 16.0, y: y + 32.0, w: inner_w - 32.0, h: 20.0 };
+        self.draw_pill_slider(pixmap, x0 + 16.0, y + 32.0, inner_w - 32.0, 20.0, state.brightness / 100.0, false, pal, scale, alpha);
+        self.hits.push(HitTarget { rect: self.brightness_slider_rect, id: HoverId::BrightnessSlider });
+        y += 76.0;
+
+        self.fill_round_rect(pixmap, x0, y, inner_w, 64.0, 18.0, with_alpha(pal.card_bg, alpha), scale);
+        self.draw_text(pixmap, if state.muted { "Sound · Muted" } else { "Sound · Speakers" }, x0 + 16.0, y + 10.0, 12.5, true, with_alpha(pal.ink, alpha), scale);
+        self.draw_text_right(pixmap, &format!("{}%", state.volume.round() as u32), x0 + inner_w - 16.0, y + 10.0, 12.0, false, with_alpha(pal.dim, alpha), scale);
+        self.volume_slider_rect = RectF { x: x0 + 16.0, y: y + 32.0, w: inner_w - 32.0, h: 20.0 };
+        self.draw_pill_slider(pixmap, x0 + 16.0, y + 32.0, inner_w - 32.0, 20.0, state.volume / 100.0, state.muted, pal, scale, alpha);
+        self.hits.push(HitTarget { rect: self.volume_slider_rect, id: HoverId::VolumeSlider });
+        y += 80.0;
+
+        // 6 circular quick-switch buttons (3x2 grid)
+        let q_items: [(Icon, &str, usize); 6] = [
+            (Icon::DoNotDisturb, "DND", 0),
+            (Icon::DarkMode, "Dark", 1),
+            (Icon::KeepAwake, "Awake", 2),
+            (Icon::Airplane, "Plane", 3),
+            (Icon::Hotspot, "Hotspot", 4),
+            (Icon::NightLight, "Night", 5),
+        ];
+        let cw = inner_w / 3.0;
+        for (i, (icon, label, idx)) in q_items.iter().enumerate() {
+            let col = i % 3;
+            let row = i / 3;
+            let cx = x0 + col as f32 * cw + cw * 0.5;
+            let cy = y + row as f32 * 70.0;
+            let on = state.quick_state(*idx);
+            let bg = if on { pal.classic_blue } else { pal.card_bg };
+            let ic = if on { rgba(255, 255, 255, 1.0) } else { pal.ink };
+            self.fill_round_rect(pixmap, cx - 22.0, cy, 44.0, 44.0, 22.0, with_alpha(bg, alpha), scale);
+            draw_icon(pixmap, *icon, (cx - 10.0) * scale, (cy + 12.0) * scale, 20.0 * scale, with_alpha(ic, alpha));
+            self.draw_text_center(pixmap, label, cx, cy + 48.0, 11.0, on, with_alpha(pal.dim, alpha), scale);
+            self.hits.push(HitTarget { rect: RectF { x: cx - 26.0, y: cy - 2.0, w: 52.0, h: 64.0 }, id: HoverId::Quick(*idx) });
+        }
+        y += 146.0;
+
+        // Hardware summary bar
+        self.fill_round_rect(pixmap, x0, y, inner_w, 42.0, 14.0, with_alpha(pal.card_bg, alpha), scale);
+        let summary = format!(
+            "CPU {}%   ·   RAM {:.1} GB   ·   GPU {}%   ·   BAT {}%",
+            state.sys.telemetry.cpu_pct,
+            state.sys.telemetry.mem_used_gb,
+            state.sys.telemetry.gpu_pct,
+            state.sys.telemetry.battery_pct
+        );
+        self.draw_text_center(pixmap, &summary, ox + PANEL_W * 0.5, y + 14.0, 11.5, true, with_alpha(pal.ink, alpha), scale);
+        self.hits.push(HitTarget { rect: RectF { x: x0, y, w: inner_w, h: 42.0 }, id: HoverId::ReadingCpu });
+        y += 52.0;
+
+        // Devices row
+        let dev_rect = RectF { x: x0 - 4.0, y, w: inner_w + 8.0, h: 36.0 };
+        draw_icon(pixmap, Icon::Gamepad, x0 * scale, (y + 8.0) * scale, 20.0 * scale, with_alpha(pal.ink, 0.9 * alpha));
+        self.draw_text(pixmap, "Devices", x0 + 30.0, y + 10.0, 13.5, false, with_alpha(pal.ink, alpha), scale);
+        draw_icon(pixmap, Icon::ChevronRight, (x0 + inner_w - 16.0) * scale, (y + 9.0) * scale, 18.0 * scale, with_alpha(pal.dim, alpha));
+        self.hits.push(HitTarget { rect: dev_rect, id: HoverId::DevicesRow });
+    }
+
+    fn draw_aurora_controls(
+        &mut self,
+        pixmap: &mut Pixmap,
+        ox: f32,
+        body_y: f32,
+        state: &AppState,
+        pal: &Palette,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let x0 = ox + BODY_PAD_X;
+        let inner_w = PANEL_W - BODY_PAD_X * 2.0;
+        let half = (inner_w - 14.0) * 0.5;
+        let mut y = body_y + 14.0;
+
+        // Pill cards for Wi-Fi & Bluetooth
+        for (i, (icon, title, sub, on, sw_id, row_id)) in [
+            (Icon::Wifi, "Wi-Fi", if state.wifi_on { state.wifi_name.as_str() } else { "Off" }, state.wifi_on, HoverId::WifiSwitch, HoverId::WifiRow),
+            (Icon::Bluetooth, "Bluetooth", if state.bt_on { "1 connected" } else { "Off" }, state.bt_on, HoverId::BtSwitch, HoverId::BtRow),
+        ].iter().enumerate() {
+            let cx = x0 + i as f32 * (half + 14.0);
+            let bg = if *on { pal.card_active_bg } else { pal.card_bg };
+            self.fill_round_rect(pixmap, cx, y, half, 60.0, 30.0, with_alpha(bg, alpha), scale);
+            self.stroke_round_rect(pixmap, cx, y, half, 60.0, 30.0, 1.2, with_alpha(if *on { pal.active } else { pal.glass_inner_border }, alpha * 0.65), scale);
+            draw_icon(pixmap, *icon, (cx + 18.0) * scale, (y + 19.0) * scale, 22.0 * scale, with_alpha(if *on { pal.active } else { pal.ink }, alpha));
+            self.draw_text(pixmap, title, cx + 48.0, y + 14.0, 13.5, true, with_alpha(pal.ink, alpha), scale);
+            self.draw_text(pixmap, sub, cx + 48.0, y + 32.0, 11.5, false, with_alpha(pal.dim, alpha), scale);
+            self.hits.push(HitTarget { rect: RectF { x: cx, y, w: 46.0, h: 60.0 }, id: *sw_id });
+            self.hits.push(HitTarget { rect: RectF { x: cx + 46.0, y, w: half - 46.0, h: 60.0 }, id: *row_id });
+        }
+        y += 76.0;
+
+        // Pill sliders
+        self.fill_round_rect(pixmap, x0, y, inner_w, 56.0, 28.0, with_alpha(pal.card_bg, alpha), scale);
+        draw_icon(pixmap, Icon::Brightness, (x0 + 18.0) * scale, (y + 18.0) * scale, 20.0 * scale, with_alpha(pal.ink, alpha));
+        self.brightness_slider_rect = RectF { x: x0 + 48.0, y: y + 19.0, w: inner_w - 108.0, h: 18.0 };
+        self.draw_pill_slider(pixmap, x0 + 48.0, y + 19.0, inner_w - 108.0, 18.0, state.brightness / 100.0, false, pal, scale, alpha);
+        self.draw_text_right(pixmap, &format!("{}%", state.brightness.round() as u32), x0 + inner_w - 18.0, y + 21.0, 12.0, true, with_alpha(pal.ink, alpha), scale);
+        self.hits.push(HitTarget { rect: self.brightness_slider_rect, id: HoverId::BrightnessSlider });
+        y += 66.0;
+
+        self.fill_round_rect(pixmap, x0, y, inner_w, 56.0, 28.0, with_alpha(pal.card_bg, alpha), scale);
+        draw_icon(pixmap, if state.muted { Icon::VolumeMuted } else { Icon::Volume }, (x0 + 18.0) * scale, (y + 18.0) * scale, 20.0 * scale, with_alpha(pal.ink, alpha));
+        self.hits.push(HitTarget { rect: RectF { x: x0 + 8.0, y: y + 8.0, w: 36.0, h: 40.0 }, id: HoverId::VolumeMute });
+        self.volume_slider_rect = RectF { x: x0 + 48.0, y: y + 19.0, w: inner_w - 108.0, h: 18.0 };
+        self.draw_pill_slider(pixmap, x0 + 48.0, y + 19.0, inner_w - 108.0, 18.0, state.volume / 100.0, state.muted, pal, scale, alpha);
+        let v_lbl = if state.muted { "Mute".to_string() } else { format!("{}%", state.volume.round() as u32) };
+        self.draw_text_right(pixmap, &v_lbl, x0 + inner_w - 18.0, y + 21.0, 12.0, true, with_alpha(pal.ink, alpha), scale);
+        self.hits.push(HitTarget { rect: self.volume_slider_rect, id: HoverId::VolumeSlider });
+        y += 74.0;
+
+        // 6 circular quick switches in 1 row
+        let q_items: [(Icon, usize); 6] = [
+            (Icon::DoNotDisturb, 0),
+            (Icon::DarkMode, 1),
+            (Icon::KeepAwake, 2),
+            (Icon::Airplane, 3),
+            (Icon::Hotspot, 4),
+            (Icon::NightLight, 5),
+        ];
+        let step = inner_w / 6.0;
+        for (i, (icon, idx)) in q_items.iter().enumerate() {
+            let cx = x0 + i as f32 * step + step * 0.5;
+            let on = state.quick_state(*idx);
+            let bg = if on { pal.active } else { pal.card_bg };
+            let ic = if on { pal.switch_knob } else { pal.ink };
+            self.fill_round_rect(pixmap, cx - 22.0, y, 44.0, 44.0, 22.0, with_alpha(bg, alpha), scale);
+            draw_icon(pixmap, *icon, (cx - 10.0) * scale, (y + 12.0) * scale, 20.0 * scale, with_alpha(ic, alpha));
+            self.hits.push(HitTarget { rect: RectF { x: cx - 24.0, y: y - 2.0, w: 48.0, h: 48.0 }, id: HoverId::Quick(*idx) });
+        }
+        y += 66.0;
+
+        // 3 Circular Gauge Rings (Processor, Memory, Graphics)
+        let gstep = inner_w / 3.0;
+        let t = &state.sys.telemetry;
+        self.draw_ring_gauge(pixmap, x0 + gstep * 0.5, y + 48.0, 34.0, t.cpu_pct as f32, pal.cpu, &format!("{}%", t.cpu_pct), "Processor", pal, scale, alpha);
+        self.draw_ring_gauge(pixmap, x0 + gstep * 1.5, y + 48.0, 34.0, t.mem_pct as f32, pal.mem, &format!("{}%", t.mem_pct), "Memory", pal, scale, alpha);
+        self.draw_ring_gauge(pixmap, x0 + gstep * 2.5, y + 48.0, 34.0, t.gpu_pct as f32, pal.gpu, &format!("{}%", t.gpu_pct), "Graphics", pal, scale, alpha);
+        self.hits.push(HitTarget { rect: RectF { x: x0, y: y + 8.0, w: inner_w, h: 106.0 }, id: HoverId::ReadingCpu });
+        y += 126.0;
+
+        self.draw_divider(pixmap, x0, y, inner_w, pal, scale, alpha);
+        y += 14.0;
+        let dev_rect = RectF { x: x0 - 4.0, y, w: inner_w + 8.0, h: 36.0 };
+        draw_icon(pixmap, Icon::Gamepad, x0 * scale, (y + 8.0) * scale, 20.0 * scale, with_alpha(pal.ink, 0.9 * alpha));
+        self.draw_text(pixmap, "Devices", x0 + 30.0, y + 10.0, 13.5, false, with_alpha(pal.ink, alpha), scale);
+        draw_icon(pixmap, Icon::ChevronRight, (x0 + inner_w - 16.0) * scale, (y + 9.0) * scale, 18.0 * scale, with_alpha(pal.dim, alpha));
+        self.hits.push(HitTarget { rect: dev_rect, id: HoverId::DevicesRow });
+    }
+
+    fn draw_deck_controls(
+        &mut self,
+        pixmap: &mut Pixmap,
+        ox: f32,
+        body_y: f32,
+        state: &AppState,
+        pal: &Palette,
+        scale: f32,
+        alpha: f32,
+    ) {
+        let x0 = ox + BODY_PAD_X;
+        let inner_w = PANEL_W - BODY_PAD_X * 2.0;
+        let left_w = inner_w * 0.68;
+        let right_w = inner_w - left_w - 14.0;
+        let rx = x0 + left_w + 14.0;
+        let mut y = body_y + 14.0;
+
+        // Stacked Wi-Fi & Bluetooth cards on the left
+        for (i, (icon, title, sub, on, sw_id, row_id)) in [
+            (Icon::Wifi, "Wi-Fi", if state.wifi_on { state.wifi_name.as_str() } else { "Off" }, state.wifi_on, HoverId::WifiSwitch, HoverId::WifiRow),
+            (Icon::Bluetooth, "Bluetooth", if state.bt_on { "1 connected" } else { "Off" }, state.bt_on, HoverId::BtSwitch, HoverId::BtRow),
+        ].iter().enumerate() {
+            let cy = y + i as f32 * 82.0;
+            let bg = if *on { pal.card_active_bg } else { pal.card_bg };
+            self.fill_round_rect(pixmap, x0, cy, left_w, 70.0, 18.0, with_alpha(bg, alpha), scale);
+            draw_icon(pixmap, *icon, (x0 + 18.0) * scale, (cy + 24.0) * scale, 22.0 * scale, with_alpha(if *on { pal.active } else { pal.ink }, alpha));
+            self.draw_text(pixmap, title, x0 + 50.0, cy + 16.0, 14.5, true, with_alpha(pal.ink, alpha), scale);
+            self.draw_text(pixmap, sub, x0 + 50.0, cy + 36.0, 12.0, false, with_alpha(pal.dim, alpha), scale);
+            self.draw_switch(pixmap, x0 + left_w - SWITCH_W - 14.0, cy + 26.0, if *on { 1.0 } else { 0.0 }, false, pal, scale, alpha);
+            self.hits.push(HitTarget { rect: RectF { x: x0 + left_w - 58.0, y: cy + 14.0, w: 50.0, h: 42.0 }, id: *sw_id });
+            self.hits.push(HitTarget { rect: RectF { x: x0, y: cy, w: left_w - 60.0, h: 70.0 }, id: *row_id });
+        }
+
+        // Tall vertical volume bar on the right
+        let vh = 152.0;
+        self.fill_round_rect(pixmap, rx, y, right_w, vh, 22.0, with_alpha(pal.track, alpha * 0.72), scale);
+        let fill_h = (vh * (state.volume / 100.0)).max(24.0);
+        let fill_c = if state.muted { with_alpha(pal.dim, 0.5) } else { pal.switch_on };
+        self.fill_round_rect(pixmap, rx, y + vh - fill_h, right_w, fill_h, 22.0, with_alpha(fill_c, alpha), scale);
+        let v_lbl = if state.muted { "Mute".to_string() } else { format!("{}%", state.volume.round() as u32) };
+        self.draw_text_center(
+            pixmap,
+            &v_lbl,
+            rx + right_w * 0.5,
+            y + 20.0,
+            15.0,
+            true,
+            with_alpha(pal.ink, alpha),
+            scale,
+        );
+        draw_icon(
+            pixmap,
+            if state.muted { Icon::VolumeMuted } else { Icon::Volume },
+            (rx + right_w * 0.5 - 11.0) * scale,
+            (y + vh - 38.0) * scale,
+            22.0 * scale,
+            with_alpha(pal.switch_knob, alpha),
+        );
+        self.volume_slider_rect = RectF { x: rx, y, w: right_w, h: vh };
+        self.hits.push(HitTarget { rect: self.volume_slider_rect, id: HoverId::VolumeSlider });
+
+        y += 168.0;
+
+        // Horizontal brightness pill
+        self.fill_round_rect(pixmap, x0, y, inner_w, 54.0, 18.0, with_alpha(pal.card_bg, alpha), scale);
+        draw_icon(pixmap, Icon::Brightness, (x0 + 16.0) * scale, (y + 17.0) * scale, 20.0 * scale, with_alpha(pal.ink, alpha));
+        self.brightness_slider_rect = RectF { x: x0 + 46.0, y: y + 18.0, w: inner_w - 106.0, h: 18.0 };
+        self.draw_pill_slider(pixmap, x0 + 46.0, y + 18.0, inner_w - 106.0, 18.0, state.brightness / 100.0, false, pal, scale, alpha);
+        self.draw_text_right(pixmap, &format!("{}%", state.brightness.round() as u32), x0 + inner_w - 16.0, y + 20.0, 12.0, true, with_alpha(pal.ink, alpha), scale);
+        self.hits.push(HitTarget { rect: self.brightness_slider_rect, id: HoverId::BrightnessSlider });
+        y += 70.0;
+
+        // 6 circular quick switches
+        let q_items: [(Icon, &str, usize); 6] = [
+            (Icon::DoNotDisturb, "DND", 0),
+            (Icon::DarkMode, "Dark", 1),
+            (Icon::KeepAwake, "Awake", 2),
+            (Icon::Airplane, "Plane", 3),
+            (Icon::Hotspot, "Hotspot", 4),
+            (Icon::NightLight, "Night", 5),
+        ];
+        let step = inner_w / 6.0;
+        for (i, (icon, label, idx)) in q_items.iter().enumerate() {
+            let cx = x0 + i as f32 * step + step * 0.5;
+            let on = state.quick_state(*idx);
+            let bg = if on { pal.active } else { pal.card_bg };
+            let ic = if on { pal.switch_knob } else { pal.ink };
+            self.fill_round_rect(pixmap, cx - 22.0, y, 44.0, 44.0, 22.0, with_alpha(bg, alpha), scale);
+            draw_icon(pixmap, *icon, (cx - 10.0) * scale, (y + 12.0) * scale, 20.0 * scale, with_alpha(ic, alpha));
+            self.draw_text_center(pixmap, label, cx, y + 48.0, 10.5, on, with_alpha(pal.dim, alpha), scale);
+            self.hits.push(HitTarget { rect: RectF { x: cx - 24.0, y: y - 2.0, w: 48.0, h: 64.0 }, id: HoverId::Quick(*idx) });
+        }
+        y += 78.0;
+
+        // 3 metric pills
+        let pw = (inner_w - 16.0) / 3.0;
+        let t = &state.sys.telemetry;
+        for (i, (c, lbl, val)) in [
+            (pal.cpu, "CPU", format!("{}%", t.cpu_pct)),
+            (pal.mem, "RAM", format!("{:.1}G", t.mem_used_gb)),
+            (pal.gpu, "GPU", format!("{}%", t.gpu_pct)),
+        ].iter().enumerate() {
+            let px = x0 + i as f32 * (pw + 8.0);
+            self.fill_round_rect(pixmap, px, y, pw, 48.0, 14.0, with_alpha(pal.card_bg, alpha), scale);
+            self.fill_round_rect(pixmap, px + 14.0, y + 19.0, 10.0, 10.0, 5.0, with_alpha(*c, alpha), scale);
+            self.draw_text(pixmap, lbl, px + 30.0, y + 17.0, 11.5, false, with_alpha(pal.dim, alpha), scale);
+            self.draw_text_right(pixmap, val, px + pw - 14.0, y + 16.0, 13.5, true, with_alpha(pal.ink, alpha), scale);
+            self.hits.push(HitTarget { rect: RectF { x: px, y, w: pw, h: 48.0 }, id: HoverId::ReadingCpu });
+        }
+        y += 66.0;
+
+        let dev_rect = RectF { x: x0 - 4.0, y, w: inner_w + 8.0, h: 36.0 };
+        draw_icon(pixmap, Icon::Gamepad, x0 * scale, (y + 8.0) * scale, 20.0 * scale, with_alpha(pal.ink, 0.9 * alpha));
+        self.draw_text(pixmap, "Devices", x0 + 30.0, y + 10.0, 13.5, false, with_alpha(pal.ink, alpha), scale);
+        draw_icon(pixmap, Icon::ChevronRight, (x0 + inner_w - 16.0) * scale, (y + 9.0) * scale, 18.0 * scale, with_alpha(pal.dim, alpha));
+        self.hits.push(HitTarget { rect: dev_rect, id: HoverId::DevicesRow });
+    }
+
     fn draw_wifi_view(&mut self, pixmap: &mut Pixmap, ox: f32, body_y: f32, state: &AppState, pal: &Palette, scale: f32, alpha: f32) {
         let x0 = ox + BODY_PAD_X;
         let inner_w = PANEL_W - BODY_PAD_X * 2.0;
@@ -1377,23 +1710,103 @@ impl Renderer {
     fn draw_glasslive_view(&mut self, pixmap: &mut Pixmap, ox: f32, body_y: f32, state: &AppState, pal: &Palette, scale: f32, alpha: f32) {
         let x0 = ox + BODY_PAD_X;
         let inner_w = PANEL_W - BODY_PAD_X * 2.0;
-        let mut y = body_y + 14.0;
+        let mut y = body_y + 12.0;
 
-        self.fill_round_rect(pixmap, x0, y, inner_w, 150.0, 16.0, with_alpha(pal.card_bg, alpha), scale);
-        self.draw_text(pixmap, "Daylight", x0 + 18.0, y + 104.0, 17.0, true, with_alpha(pal.ink, alpha), scale);
-        self.draw_text(pixmap, "Live wallpaper · Glass adapts automatically", x0 + 18.0, y + 126.0, 11.5, false, with_alpha(pal.dim, alpha), scale);
-        y += 170.0;
+        self.draw_text(pixmap, "Control Center Skin", x0, y, 12.5, true, with_alpha(pal.dim, alpha), scale);
+        y += 24.0;
 
-        self.draw_text(pixmap, "Playback", x0, y, 12.0, true, with_alpha(pal.dim, alpha), scale);
-        y += 28.0;
-        self.draw_text(pixmap, "Play on battery", x0, y + 4.0, 14.0, false, with_alpha(pal.ink, alpha), scale);
-        self.draw_switch(pixmap, x0 + inner_w - SWITCH_W, y + 2.0, if state.play_on_battery { 1.0 } else { 0.0 }, false, pal, scale, alpha);
-        y += 48.0;
+        // 4 Skin segmented buttons
+        let gap = 8.0;
+        let sw = (inner_w - gap * 3.0) / 4.0;
+        for (i, skin) in Skin::ALL.iter().enumerate() {
+            let sx = x0 + i as f32 * (sw + gap);
+            let rect = RectF { x: sx, y, w: sw, h: 42.0 };
+            let active = state.skin == *skin;
+            let hovered = state.hovered == HoverId::SkinChoice(i);
+            let bg = if active {
+                pal.switch_on
+            } else if hovered {
+                pal.hover_bg
+            } else {
+                pal.card_bg
+            };
+            let fg = if active { pal.switch_knob } else { pal.ink };
+            self.fill_round_rect(pixmap, sx, y, sw, 42.0, 12.0, with_alpha(bg, alpha), scale);
+            self.draw_text_center(pixmap, skin.name(), sx + sw * 0.5, y + 14.0, 13.0, active, with_alpha(fg, alpha), scale);
+            self.hits.push(HitTarget { rect, id: HoverId::SkinChoice(i) });
+        }
+
+        y += 58.0;
         self.draw_divider(pixmap, x0, y, inner_w, pal, scale, alpha);
         y += 16.0;
-        self.draw_text(pixmap, "Theme mode", x0, y + 4.0, 14.0, false, with_alpha(pal.ink, alpha), scale);
-        self.draw_switch(pixmap, x0 + inner_w - SWITCH_W, y + 2.0, state.anim_dark.current, state.hovered == HoverId::Quick(1), pal, scale, alpha);
-        self.hits.push(HitTarget { rect: RectF { x: x0, y, w: inner_w, h: 30.0 }, id: HoverId::Quick(1) });
+
+        self.draw_text(pixmap, "Glass Theme", x0, y, 12.5, true, with_alpha(pal.dim, alpha), scale);
+        y += 24.0;
+
+        // 6 Theme swatches (2 columns x 3 rows)
+        let t_gap = 12.0;
+        let tw = (inner_w - t_gap) * 0.5;
+        let th = 72.0;
+        for (i, theme) in GlassTheme::ALL.iter().enumerate() {
+            let col = i % 2;
+            let row = i / 2;
+            let tx = x0 + col as f32 * (tw + t_gap);
+            let ty = y + row as f32 * (th + t_gap);
+            let rect = RectF { x: tx, y: ty, w: tw, h: th };
+            let active = state.theme == *theme;
+            let (top, mid, bot, bloom, _) = theme.backdrop_colors();
+
+            // Swatch gradient card
+            let mut pb = PathBuilder::new();
+            rounded_rect_path(&mut pb, tx, ty, tw, th, 14.0);
+            if let Some(path) = pb.finish() {
+                if let Some(shader) = LinearGradient::new(
+                    Point::from_xy(tx, ty),
+                    Point::from_xy(tx + tw, ty + th),
+                    vec![
+                        GradientStop::new(0.0, top),
+                        GradientStop::new(0.55, mid),
+                        GradientStop::new(1.0, bot),
+                    ],
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    let mut p = Paint::default();
+                    p.shader = shader;
+                    p.anti_alias = true;
+                    pixmap.fill_path(&path, &p, FillRule::Winding, Transform::from_scale(scale, scale), None);
+                }
+                // Accent bloom dot
+                self.fill_round_rect(pixmap, tx + tw - 42.0, ty + 14.0, 28.0, 28.0, 14.0, with_alpha(bloom, 0.9), scale);
+                let border_c = if active { pal.active } else { pal.glass_inner_border };
+                let bw = if active { 2.5 } else { 1.0 };
+                self.stroke_round_rect(pixmap, tx, ty, tw, th, 14.0, bw, with_alpha(border_c, alpha), scale);
+            }
+
+            let label_c = if theme.is_dark() { rgba(255, 255, 255, 0.96) } else { rgba(6, 17, 29, 0.94) };
+            let mode_lbl = if theme.is_dark() { "Dark glass" } else { "Light glass" };
+            let sub_c = with_alpha(label_c, 0.72);
+            self.draw_text(pixmap, theme.name(), tx + 14.0, ty + 20.0, 13.5, true, with_alpha(label_c, alpha), scale);
+            self.draw_text(pixmap, mode_lbl, tx + 14.0, ty + 40.0, 11.0, false, with_alpha(sub_c, alpha), scale);
+            if active {
+                draw_icon(pixmap, Icon::Check, (tx + tw - 26.0) * scale, (ty + th - 26.0) * scale, 16.0 * scale, with_alpha(label_c, alpha));
+            }
+            self.hits.push(HitTarget { rect, id: HoverId::ThemeChoice(i) });
+        }
+
+        y += 3.0 * (th + t_gap) + 8.0;
+        self.draw_divider(pixmap, x0, y, inner_w, pal, scale, alpha);
+        y += 14.0;
+        self.draw_text_center(
+            pixmap,
+            "Shortcuts: T cycle skin · 1-4 skin · D dark/light · Esc close",
+            ox + PANEL_W * 0.5,
+            y,
+            11.0,
+            false,
+            with_alpha(pal.dim, alpha),
+            scale,
+        );
     }
 
     fn draw_notifications_view(&mut self, pixmap: &mut Pixmap, ox: f32, body_y: f32, state: &AppState, pal: &Palette, scale: f32, alpha: f32) {
@@ -1566,35 +1979,4 @@ fn load_first_font(candidates: &[&str]) -> Option<Vec<u8>> {
     None
 }
 
-fn blend_palette(a: &Palette, b: &Palette, t: f32) -> Palette {
-    if t <= 0.001 {
-        return *a;
-    }
-    if t >= 0.999 {
-        return *b;
-    }
-    Palette {
-        ink: lerp_color(a.ink, b.ink, t),
-        dim: lerp_color(a.dim, b.dim, t),
-        hair: lerp_color(a.hair, b.hair, t),
-        active: lerp_color(a.active, b.active, t),
-        switch_on: lerp_color(a.switch_on, b.switch_on, t),
-        switch_knob: lerp_color(a.switch_knob, b.switch_knob, t),
-        track: lerp_color(a.track, b.track, t),
-        hover_bg: lerp_color(a.hover_bg, b.hover_bg, t),
-        glass_tint: lerp_color(a.glass_tint, b.glass_tint, t),
-        glass_inner_border: lerp_color(a.glass_inner_border, b.glass_inner_border, t),
-        outer_shadow: lerp_color(a.outer_shadow, b.outer_shadow, t),
-        cpu: lerp_color(a.cpu, b.cpu, t),
-        mem: lerp_color(a.mem, b.mem, t),
-        gpu: lerp_color(a.gpu, b.gpu, t),
-        healthy: lerp_color(a.healthy, b.healthy, t),
-        healthy_fill_top: lerp_color(a.healthy_fill_top, b.healthy_fill_top, t),
-        healthy_fill_bot: lerp_color(a.healthy_fill_bot, b.healthy_fill_bot, t),
-        charge: lerp_color(a.charge, b.charge, t),
-        dot_off: lerp_color(a.dot_off, b.dot_off, t),
-        card_bg: lerp_color(a.card_bg, b.card_bg, t),
-        card_active_bg: lerp_color(a.card_active_bg, b.card_active_bg, t),
-        danger: lerp_color(a.danger, b.danger, t),
-    }
-}
+

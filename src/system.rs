@@ -35,7 +35,9 @@ impl Default for Telemetry {
 }
 
 pub struct SystemBackend {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     prev_cpu_idle: u64,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     prev_cpu_total: u64,
     pub telemetry: Telemetry,
 }
@@ -43,7 +45,9 @@ pub struct SystemBackend {
 impl SystemBackend {
     pub fn new() -> Self {
         let mut backend = Self {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             prev_cpu_idle: 0,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             prev_cpu_total: 0,
             telemetry: Telemetry::default(),
         };
@@ -71,13 +75,28 @@ impl SystemBackend {
                 }
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            unsafe {
+                use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+                let mut si = SYSTEM_INFO::default();
+                GetSystemInfo(&mut si);
+                if si.dwNumberOfProcessors > 0 {
+                    self.telemetry.cpu_cores = si.dwNumberOfProcessors as usize;
+                }
+            }
+            if let Ok(name) = std::env::var("PROCESSOR_IDENTIFIER") {
+                if !name.is_empty() {
+                    self.telemetry.cpu_name = name;
+                }
+            }
+        }
     }
 
-    /// Refresh CPU, memory, battery, and GPU telemetry using zero-dependency procfs/sysfs reads.
+    /// Refresh CPU, memory, battery, and GPU telemetry using native OS APIs (zero subprocess overhead).
     pub fn refresh(&mut self) {
         #[cfg(target_os = "linux")]
         {
-            // 1. CPU from /proc/stat
             if let Ok(stat) = std::fs::read_to_string("/proc/stat") {
                 if let Some(first) = stat.lines().next() {
                     let nums: Vec<u64> = first
@@ -100,7 +119,6 @@ impl SystemBackend {
                 }
             }
 
-            // 2. Memory from /proc/meminfo
             if let Ok(mem) = std::fs::read_to_string("/proc/meminfo") {
                 let mut total_kb = 0u64;
                 let mut avail_kb = 0u64;
@@ -121,7 +139,6 @@ impl SystemBackend {
                 }
             }
 
-            // 3. Battery from /sys/class/power_supply/BAT*
             if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().to_string();
@@ -151,7 +168,6 @@ impl SystemBackend {
                 }
             }
 
-            // 4. GPU busy percent from sysfs (AMD/Intel if exposed)
             if let Ok(entries) = std::fs::read_dir("/sys/class/drm") {
                 for entry in entries.flatten() {
                     let p = entry.path().join("device/gpu_busy_percent");
@@ -164,9 +180,104 @@ impl SystemBackend {
                 }
             }
         }
+
+        #[cfg(target_os = "windows")]
+        unsafe {
+            use windows::Win32::Foundation::FILETIME;
+            use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+            use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            use windows::Win32::System::Threading::GetSystemTimes;
+
+            // 1. Battery
+            let mut sps = SYSTEM_POWER_STATUS::default();
+            if GetSystemPowerStatus(&mut sps).is_ok() {
+                if sps.BatteryLifePercent <= 100 {
+                    self.telemetry.battery_pct = sps.BatteryLifePercent;
+                }
+                self.telemetry.battery_charging = sps.ACLineStatus == 1 || (sps.BatteryFlag & 8) != 0;
+            }
+
+            // 2. Memory
+            let mut ms = MEMORYSTATUSEX {
+                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
+            if GlobalMemoryStatusEx(&mut ms).is_ok() && ms.ullTotalPhys > 0 {
+                let used = ms.ullTotalPhys.saturating_sub(ms.ullAvailPhys);
+                self.telemetry.mem_total_gb = ms.ullTotalPhys as f32 / 1_073_741_824.0;
+                self.telemetry.mem_used_gb = used as f32 / 1_073_741_824.0;
+                self.telemetry.mem_pct = ms.dwMemoryLoad.min(100) as u8;
+            }
+
+            // 3. CPU
+            let ft_to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+            let mut idle = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_ok() {
+                let i = ft_to_u64(idle);
+                let t = ft_to_u64(kernel).saturating_add(ft_to_u64(user));
+                if self.prev_cpu_total > 0 && t > self.prev_cpu_total {
+                    let dt = t - self.prev_cpu_total;
+                    let di = i.saturating_sub(self.prev_cpu_idle);
+                    let busy = dt.saturating_sub(di) as f32 / dt as f32;
+                    self.telemetry.cpu_pct = (busy * 100.0).round().clamp(0.0, 100.0) as u8;
+                }
+                self.prev_cpu_idle = i;
+                self.prev_cpu_total = t;
+            }
+        }
+    }
+
+    /// Read current master audio volume (0..100) and mute state in real time.
+    pub fn read_audio() -> Option<(u8, bool)> {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            return win_audio::get_volume_and_mute();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let out = Command::new("wpctl")
+                .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+                .output()
+                .ok()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            // Format: "Volume: 0.66 [MUTED]"
+            let muted = text.contains("MUTED");
+            let val = text
+                .split_whitespace()
+                .nth(1)?
+                .parse::<f32>()
+                .ok()?;
+            Some(((val * 100.0).round().clamp(0.0, 100.0) as u8, muted))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        None
+    }
+
+    /// Read current screen brightness (0..100) in real time.
+    pub fn read_brightness() -> Option<u8> {
+        #[cfg(target_os = "linux")]
+        {
+            let out = Command::new("brightnessctl").args(["-m"]).output().ok()?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            // Format: device,class,cur,pct%,max
+            let pct_field = text.split(',').nth(3)?;
+            pct_field.trim_end_matches('%').parse::<u8>().ok()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            win_brightness::get_brightness()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        None
     }
 
     pub fn set_volume(pct: u8) {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = unsafe { win_audio::set_volume(pct.min(100)) };
+        }
         #[cfg(target_os = "linux")]
         {
             let pct_str = format!("{}%", pct.min(100));
@@ -179,11 +290,15 @@ impl SystemBackend {
                     .output();
             });
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = pct;
     }
 
     pub fn set_muted(muted: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = unsafe { win_audio::set_mute(muted) };
+        }
         #[cfg(target_os = "linux")]
         {
             let wp = if muted { "1" } else { "0" };
@@ -197,11 +312,18 @@ impl SystemBackend {
                     .output();
             });
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = muted;
     }
 
     pub fn set_brightness(pct: u8) {
+        #[cfg(target_os = "windows")]
+        {
+            let val = pct.clamp(5, 100);
+            std::thread::spawn(move || {
+                win_brightness::set_brightness(val);
+            });
+        }
         #[cfg(target_os = "linux")]
         {
             let pct_str = format!("{}%", pct.clamp(5, 100));
@@ -209,7 +331,7 @@ impl SystemBackend {
                 let _ = Command::new("brightnessctl").args(["set", &pct_str]).output();
             });
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = pct;
     }
 
@@ -235,5 +357,124 @@ impl SystemBackend {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = enabled;
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_audio {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    unsafe fn get_endpoint() -> windows::core::Result<IAudioEndpointVolume> {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+    }
+
+    pub unsafe fn get_volume_and_mute() -> Option<(u8, bool)> {
+        let ep = get_endpoint().ok()?;
+        let scalar = ep.GetMasterVolumeLevelScalar().ok()?;
+        let muted = ep.GetMute().ok()?.as_bool();
+        Some(((scalar * 100.0).round().clamp(0.0, 100.0) as u8, muted))
+    }
+
+    pub unsafe fn set_volume(pct: u8) -> windows::core::Result<()> {
+        let ep = get_endpoint()?;
+        let scalar = (pct as f32 / 100.0).clamp(0.0, 1.0);
+        ep.SetMasterVolumeLevelScalar(scalar, std::ptr::null())
+    }
+
+    pub unsafe fn set_mute(muted: bool) -> windows::core::Result<()> {
+        let ep = get_endpoint()?;
+        ep.SetMute(muted, std::ptr::null())
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_brightness {
+    use std::process::Command;
+
+    pub fn get_brightness() -> Option<u8> {
+        let out = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1).CurrentBrightness",
+            ])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.trim().parse::<u8>().ok().map(|v| v.min(100))
+    }
+
+    pub fn set_brightness(pct: u8) {
+        let cmd = format!(
+            "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | Select-Object -First 1; if ($m) {{ Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{ Brightness = [byte]{}; Timeout = [uint32]1 }} | Out-Null }}",
+            pct.clamp(5, 100)
+        );
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &cmd])
+            .output();
+    }
+}
+
+/// Apply native Windows taskbar-anchored bottom-right position, always-on-top, and rounded window region.
+#[cfg(target_os = "windows")]
+pub fn configure_windows_panel(hwnd_raw: isize, width_px: i32, height_px: i32, radius_px: i32) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+    use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SystemParametersInfoW, HWND_TOPMOST, SPI_GETWORKAREA, SWP_NOACTIVATE,
+        SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+
+        // 1. Anchor to bottom-right right above the Windows taskbar (like native Quick Settings)
+        let mut work = RECT::default();
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut _ as *mut core::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            let margin = 12;
+            let x = work.right - width_px - margin;
+            let y = work.bottom - height_px - margin;
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                width_px,
+                height_px,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+
+        // 2. Native Windows 11 rounded corners + exact rounded clip region (removes rectangular border box!)
+        let pref = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &pref as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&pref) as u32,
+        );
+        let rgn = CreateRoundRectRgn(0, 0, width_px + 1, height_px + 1, radius_px * 2, radius_px * 2);
+        let _ = SetWindowRgn(hwnd, rgn, true);
     }
 }

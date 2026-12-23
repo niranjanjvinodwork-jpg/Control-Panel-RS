@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crate::system::SystemBackend;
-use crate::theme::ease_horizon;
+use crate::theme::{ease_horizon, GlassTheme, Skin};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -50,6 +51,8 @@ pub enum HoverId {
     PhoneBtn,
     BackBtn,
     SubItem(usize),
+    SkinChoice(usize),
+    ThemeChoice(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -100,6 +103,8 @@ impl AnimVal {
 
 pub struct AppState {
     pub view: View,
+    pub skin: Skin,
+    pub theme: GlassTheme,
     pub open_at: Instant,
     pub view_changed_at: Instant,
     pub hovered: HoverId,
@@ -117,7 +122,7 @@ pub struct AppState {
     pub app_vol_sys: f32,
     pub output_idx: usize,
 
-    // 7 Quick switches matching Glassline Horizon
+    // 7 Quick switches matching Glassline
     pub dnd: bool,
     pub dark_mode: bool,
     pub keep_awake: bool,
@@ -129,8 +134,6 @@ pub struct AppState {
     // Animated switch positions (0.0 = off, 1.0 = on)
     pub anim_wifi: AnimVal,
     pub anim_bt: AnimVal,
-    pub anim_night_sub: AnimVal,
-    pub anim_keep_sub: AnimVal,
     pub anim_dark: AnimVal,
     pub anim_meter_b_hover: AnimVal,
     pub anim_meter_v_hover: AnimVal,
@@ -148,12 +151,16 @@ pub struct AppState {
     pub dragging_app1: bool,
     pub dragging_app2: bool,
 
+    // Throttling for real-time sync
+    last_brightness_write: Instant,
+    last_audio_sync: Instant,
+    pub last_telemetry: Instant,
+
     // Telemetry + chart history
     pub sys: SystemBackend,
     pub cpu_hist: VecDeque<f32>,
     pub mem_hist: VecDeque<f32>,
     pub gpu_hist: VecDeque<f32>,
-    pub last_telemetry: Instant,
 
     // Pointer position
     pub mouse_x: f32,
@@ -161,8 +168,28 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(dark_mode: bool) -> Self {
+    pub fn new(force_dark: Option<bool>) -> Self {
         let now = Instant::now();
+        let (saved_skin, saved_theme) = load_config();
+        let theme = match force_dark {
+            Some(true) => {
+                if saved_theme.is_dark() {
+                    saved_theme
+                } else {
+                    GlassTheme::AlaskanAurora
+                }
+            }
+            Some(false) => {
+                if saved_theme.is_dark() {
+                    GlassTheme::Daylight
+                } else {
+                    saved_theme
+                }
+            }
+            None => saved_theme,
+        };
+        let dark_mode = theme.is_dark();
+
         let sys = SystemBackend::new();
         let mut cpu_hist = VecDeque::with_capacity(60);
         let mut mem_hist = VecDeque::with_capacity(60);
@@ -174,8 +201,18 @@ impl AppState {
             gpu_hist.push_back((sys.telemetry.gpu_pct as f32 + wave * 0.4).clamp(1.0, 98.0));
         }
 
+        // Read initial live volume/mute immediately on startup
+        let (volume, muted) = SystemBackend::read_audio()
+            .map(|(v, m)| (v as f32, m))
+            .unwrap_or((66.0, false));
+        let brightness = SystemBackend::read_brightness()
+            .map(|b| b as f32)
+            .unwrap_or(75.0);
+
         Self {
             view: View::Controls,
+            skin: saved_skin,
+            theme,
             open_at: now,
             view_changed_at: now,
             hovered: HoverId::None,
@@ -183,9 +220,9 @@ impl AppState {
             wifi_name: "Home".into(),
             bt_on: true,
             bt_connected: 1,
-            brightness: 75.0,
-            volume: 66.0,
-            muted: false,
+            brightness,
+            volume,
+            muted,
             mic_volume: 100.0,
             app_vol_media: 80.0,
             app_vol_sys: 45.0,
@@ -199,17 +236,14 @@ impl AppState {
             live_captions: false,
             anim_wifi: AnimVal::new(1.0, 0.18),
             anim_bt: AnimVal::new(1.0, 0.18),
-            anim_night_sub: AnimVal::new(0.0, 0.18),
-            anim_keep_sub: AnimVal::new(0.0, 0.18),
             anim_dark: AnimVal::new(if dark_mode { 1.0 } else { 0.0 }, 0.22),
             anim_meter_b_hover: AnimVal::new(0.0, 0.18),
             anim_meter_v_hover: AnimVal::new(0.0, 0.18),
             power_mode: PowerMode::Balanced,
             play_on_battery: true,
             notifications: vec![
-                ("System".into(), "All services running smoothly".into()),
-                ("Battery".into(), "Charging — 78% remaining".into()),
-                ("Network".into(), "Connected to Home (5 GHz)".into()),
+                ("System".into(), "Real-time audio & telemetry synced".into()),
+                ("Themes".into(), "Switch all 4 skins & 6 themes in GlassLive".into()),
             ],
             dragging_brightness: false,
             dragging_volume: false,
@@ -217,25 +251,24 @@ impl AppState {
             dragging_mic: false,
             dragging_app1: false,
             dragging_app2: false,
+            last_brightness_write: now - Duration::from_secs(1),
+            last_audio_sync: now,
+            last_telemetry: now,
             sys,
             cpu_hist,
             mem_hist,
             gpu_hist,
-            last_telemetry: now,
             mouse_x: -1.0,
             mouse_y: -1.0,
         }
     }
 
-    /// Force animations to completed state (used for deterministic snapshot rendering).
     pub fn settle_animations(&mut self) {
-        let past = Instant::now() - std::time::Duration::from_secs(5);
+        let past = Instant::now() - Duration::from_secs(5);
         self.open_at = past;
         self.view_changed_at = past;
         self.anim_wifi.current = self.anim_wifi.target;
         self.anim_bt.current = self.anim_bt.target;
-        self.anim_night_sub.current = self.anim_night_sub.target;
-        self.anim_keep_sub.current = self.anim_keep_sub.target;
         self.anim_dark.current = self.anim_dark.target;
         self.anim_meter_b_hover.current = self.anim_meter_b_hover.target;
         self.anim_meter_v_hover.current = self.anim_meter_v_hover.target;
@@ -247,6 +280,21 @@ impl AppState {
             self.view_changed_at = Instant::now();
             self.hovered = HoverId::None;
         }
+    }
+
+    pub fn set_skin(&mut self, skin: Skin) {
+        if self.skin != skin {
+            self.skin = skin;
+            self.view_changed_at = Instant::now();
+            save_config(self.skin, self.theme);
+        }
+    }
+
+    pub fn set_theme(&mut self, theme: GlassTheme) {
+        self.theme = theme;
+        self.dark_mode = theme.is_dark();
+        self.anim_dark.set_target(if self.dark_mode { 1.0 } else { 0.0 });
+        save_config(self.skin, self.theme);
     }
 
     pub fn toggle_wifi(&mut self) {
@@ -271,13 +319,13 @@ impl AppState {
         match idx {
             0 => self.dnd = !self.dnd,
             1 => {
-                self.dark_mode = !self.dark_mode;
-                self.anim_dark.set_target(if self.dark_mode { 1.0 } else { 0.0 });
+                if self.dark_mode {
+                    self.set_theme(GlassTheme::Daylight);
+                } else {
+                    self.set_theme(GlassTheme::AlaskanAurora);
+                }
             }
-            2 => {
-                self.keep_awake = !self.keep_awake;
-                self.anim_keep_sub.set_target(if self.keep_awake { 1.0 } else { 0.0 });
-            }
+            2 => self.keep_awake = !self.keep_awake,
             3 => {
                 self.airplane = !self.airplane;
                 if self.airplane {
@@ -290,10 +338,7 @@ impl AppState {
                 }
             }
             4 => self.hotspot = !self.hotspot,
-            5 => {
-                self.night_light = !self.night_light;
-                self.anim_night_sub.set_target(if self.night_light { 1.0 } else { 0.0 });
-            }
+            5 => self.night_light = !self.night_light,
             6 => self.live_captions = !self.live_captions,
             _ => {}
         }
@@ -313,13 +358,18 @@ impl AppState {
     }
 
     pub fn set_brightness(&mut self, val: f32) {
-        let clamped = val.clamp(0.0, 100.0).round();
-        if (self.brightness - clamped).abs() >= 1.0 {
-            self.brightness = clamped;
+        let clamped = val.clamp(5.0, 100.0).round();
+        let changed = (self.brightness - clamped).abs() >= 1.0;
+        self.brightness = clamped;
+        if changed && self.last_brightness_write.elapsed() >= Duration::from_millis(80) {
+            self.last_brightness_write = Instant::now();
             SystemBackend::set_brightness(clamped as u8);
-        } else {
-            self.brightness = clamped;
         }
+    }
+
+    pub fn flush_brightness(&mut self) {
+        self.last_brightness_write = Instant::now();
+        SystemBackend::set_brightness(self.brightness.round() as u8);
     }
 
     pub fn set_volume(&mut self, val: f32) {
@@ -335,6 +385,23 @@ impl AppState {
     pub fn toggle_mute(&mut self) {
         self.muted = !self.muted;
         SystemBackend::set_muted(self.muted);
+    }
+
+    /// Real-time audio sync so external volume keys or mixer changes reflect live.
+    pub fn sync_audio_if_due(&mut self, now: Instant) -> bool {
+        if self.dragging_volume || now.duration_since(self.last_audio_sync) < Duration::from_millis(350) {
+            return false;
+        }
+        self.last_audio_sync = now;
+        if let Some((vol, muted)) = SystemBackend::read_audio() {
+            let changed = (self.volume.round() as u8 != vol) || (self.muted != muted);
+            if changed {
+                self.volume = vol as f32;
+                self.muted = muted;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn refresh_telemetry(&mut self) {
@@ -354,30 +421,73 @@ impl AppState {
         }
     }
 
-    /// Tick all active animations. Returns `true` if another frame should be scheduled immediately.
     pub fn tick_animations(&mut self, now: Instant) -> bool {
-        self.anim_meter_b_hover
-            .set_target(if self.hovered == HoverId::BrightnessSlider || self.dragging_brightness { 1.0 } else { 0.0 });
-        self.anim_meter_v_hover
-            .set_target(if self.hovered == HoverId::VolumeSlider || self.dragging_volume { 1.0 } else { 0.0 });
+        self.anim_meter_b_hover.set_target(
+            if self.hovered == HoverId::BrightnessSlider || self.dragging_brightness {
+                1.0
+            } else {
+                0.0
+            },
+        );
+        self.anim_meter_v_hover.set_target(
+            if self.hovered == HoverId::VolumeSlider || self.dragging_volume {
+                1.0
+            } else {
+                0.0
+            },
+        );
 
         let mut active = false;
         active |= self.anim_wifi.tick(now);
         active |= self.anim_bt.tick(now);
-        active |= self.anim_night_sub.tick(now);
-        active |= self.anim_keep_sub.tick(now);
         active |= self.anim_dark.tick(now);
         active |= self.anim_meter_b_hover.tick(now);
         active |= self.anim_meter_v_hover.tick(now);
 
-        // Panel unfold (0.26s) + battery fill (0.75s) + dot matrix stagger (0.55s)
         if now.duration_since(self.open_at).as_secs_f32() < 0.80 {
             active = true;
         }
-        // Sub-view roll transition (0.22s)
         if now.duration_since(self.view_changed_at).as_secs_f32() < 0.25 {
             active = true;
         }
         active
+    }
+}
+
+fn config_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("control-panel-rs").join("config.txt"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config").join("control-panel-rs").join("config.txt"))
+    }
+}
+
+fn load_config() -> (Skin, GlassTheme) {
+    let mut skin = Skin::Horizon;
+    let mut theme = GlassTheme::Daylight;
+    if let Some(path) = config_path() {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            for line in content.lines() {
+                if let Some(v) = line.strip_prefix("skin=") {
+                    skin = Skin::from_str(v);
+                } else if let Some(v) = line.strip_prefix("theme=") {
+                    theme = GlassTheme::from_str(v);
+                }
+            }
+        }
+    }
+    (skin, theme)
+}
+
+fn save_config(skin: Skin, theme: GlassTheme) {
+    if let Some(path) = config_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let data = format!("skin={}\ntheme={}\n", skin.name(), theme.name());
+        let _ = std::fs::write(path, data);
     }
 }

@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod icons;
 mod render;
 mod state;
@@ -16,14 +18,14 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Window, WindowId, WindowLevel};
 
 use render::{RectF, Renderer};
 use state::{AppState, HoverId, PowerMode, View};
-use theme::PANEL_W;
+use theme::{GlassTheme, Skin, PANEL_H_CONTROLS, PANEL_W};
 
-const WIN_W: f32 = PANEL_W + 44.0;
-const WIN_H: f32 = 590.0;
+const WIN_W: f32 = PANEL_W;
+const WIN_H: f32 = PANEL_H_CONTROLS;
 
 struct App {
     window: Option<Rc<Window>>,
@@ -35,13 +37,13 @@ struct App {
 }
 
 impl App {
-    fn new(dark: bool) -> Self {
+    fn new(force_dark: Option<bool>) -> Self {
         Self {
             window: None,
             surface: None,
             pixmap: None,
             renderer: Renderer::new(),
-            state: AppState::new(dark),
+            state: AppState::new(force_dark),
             scale: 1.0,
         }
     }
@@ -50,13 +52,21 @@ impl App {
         (((px - rect.x) / rect.w.max(1.0)).clamp(0.0, 1.0) * 100.0).round()
     }
 
+    fn slider_val_from_y(rect: RectF, py: f32) -> f32 {
+        ((1.0 - (py - rect.y) / rect.h.max(1.0)).clamp(0.0, 1.0) * 100.0).round()
+    }
+
     fn update_drag(&mut self, px: f32, py: f32) {
         if self.state.dragging_brightness {
             let v = Self::slider_val_from_x(self.renderer.brightness_slider_rect, px);
             self.state.set_brightness(v);
         }
         if self.state.dragging_volume {
-            let v = Self::slider_val_from_x(self.renderer.volume_slider_rect, px);
+            let v = if self.state.view == View::Controls && self.state.skin == Skin::Deck {
+                Self::slider_val_from_y(self.renderer.volume_slider_rect, py)
+            } else {
+                Self::slider_val_from_x(self.renderer.volume_slider_rect, px)
+            };
             self.state.set_volume(v);
         }
         if self.state.dragging_mic {
@@ -72,11 +82,10 @@ impl App {
             let (cx, cy, _) = self.renderer.dial_center;
             let dx = px - cx;
             let dy = py - cy;
-            let mut deg = dy.atan2(dx).to_degrees(); // -180..180
+            let mut deg = dy.atan2(dx).to_degrees();
             if deg < 0.0 {
                 deg += 360.0;
             }
-            // Map 135° -> 0%, going clockwise through 270° -> 0° -> 45° -> 100%
             let rel = (deg - 135.0 + 360.0) % 360.0;
             let pct = if rel <= 270.0 {
                 (rel / 270.0) * 100.0
@@ -92,7 +101,6 @@ impl App {
     fn handle_click(&mut self, px: f32, py: f32, _event_loop: &ActiveEventLoop) {
         let hit = self.renderer.hit_test(px, py);
 
-        // Check dial press in Display view
         if self.state.view == View::Display {
             let (cx, cy, r) = self.renderer.dial_center;
             let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
@@ -103,7 +111,6 @@ impl App {
             }
         }
 
-        // Check Sound sub-view sliders
         if self.state.view == View::Sound {
             if self.renderer.mic_slider_rect.contains(px, py) {
                 self.state.dragging_mic = true;
@@ -149,7 +156,19 @@ impl App {
             HoverId::NotifBtn => self.state.set_view(View::Notifications),
             HoverId::SettingsBtn => self.state.set_view(View::GlassLive),
             HoverId::PhoneBtn => {
-                self.state.notifications.insert(0, ("Phone Link".into(), "Opened Phone Link".into()));
+                self.state
+                    .notifications
+                    .insert(0, ("Phone Link".into(), "Opened Phone Link".into()));
+            }
+            HoverId::SkinChoice(idx) => {
+                if let Some(skin) = Skin::ALL.get(idx) {
+                    self.state.set_skin(*skin);
+                }
+            }
+            HoverId::ThemeChoice(idx) => {
+                if let Some(theme) = GlassTheme::ALL.get(idx) {
+                    self.state.set_theme(*theme);
+                }
             }
             HoverId::SubItem(idx) => match self.state.view {
                 View::Wifi => {
@@ -210,7 +229,6 @@ impl App {
                 NonZeroU32::new(phys.height).unwrap(),
             );
             if let Ok(mut buffer) = surface.buffer_mut() {
-                // Convert tiny-skia RGBA bytes to softbuffer 0x00RRGGBB u32
                 let src = pixmap.data();
                 for (dst_px, chunk) in buffer.iter_mut().zip(src.chunks_exact(4)) {
                     let r = chunk[0] as u32;
@@ -231,11 +249,30 @@ impl ApplicationHandler for App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("Glassline Control Center")
+            .with_title("Control Panel RS")
             .with_inner_size(LogicalSize::new(WIN_W, WIN_H))
             .with_resizable(false)
-            .with_decorations(false);
+            .with_decorations(false)
+            .with_window_level(WindowLevel::AlwaysOnTop);
         let window = Rc::new(event_loop.create_window(attrs).expect("Failed to create window"));
+
+        #[cfg(target_os = "windows")]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = window.window_handle() {
+                if let RawWindowHandle::Win32(h) = handle.as_raw() {
+                    let phys = window.inner_size();
+                    let radius = (theme::PANEL_RADIUS * window.scale_factor() as f32).round() as i32;
+                    system::configure_windows_panel(
+                        h.hwnd.get(),
+                        phys.width as i32,
+                        phys.height as i32,
+                        radius,
+                    );
+                }
+            }
+        }
+
         let context = Context::new(window.clone()).expect("Failed to create softbuffer context");
         let surface = Surface::new(&context, window.clone()).expect("Failed to create surface");
         self.window = Some(window);
@@ -279,6 +316,9 @@ impl ApplicationHandler for App {
                         w.request_redraw();
                     }
                 } else {
+                    if self.state.dragging_brightness || self.state.dragging_dial {
+                        self.state.flush_brightness();
+                    }
                     self.state.dragging_brightness = false;
                     self.state.dragging_volume = false;
                     self.state.dragging_dial = false;
@@ -306,6 +346,42 @@ impl ApplicationHandler for App {
                                 w.request_redraw();
                             }
                         }
+                        Key::Character("t") | Key::Character("T") => {
+                            let next = self.state.skin.next();
+                            self.state.set_skin(next);
+                            self.state.set_view(View::Controls);
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                        }
+                        Key::Character("1") => {
+                            self.state.set_skin(Skin::Horizon);
+                            self.state.set_view(View::Controls);
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                        }
+                        Key::Character("2") => {
+                            self.state.set_skin(Skin::Classic);
+                            self.state.set_view(View::Controls);
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                        }
+                        Key::Character("3") => {
+                            self.state.set_skin(Skin::Aurora);
+                            self.state.set_view(View::Controls);
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                        }
+                        Key::Character("4") => {
+                            self.state.set_skin(Skin::Deck);
+                            self.state.set_view(View::Controls);
+                            if let Some(w) = &self.window {
+                                w.request_redraw();
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -320,9 +396,9 @@ impl ApplicationHandler for App {
                         Instant::now() + Duration::from_millis(16),
                     ));
                 } else {
-                    // Pure zero-CPU idle wait until next telemetry tick (2s) or user input
-                    let next_tel = self.state.last_telemetry + Duration::from_secs(2);
-                    event_loop.set_control_flow(ControlFlow::WaitUntil(next_tel));
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(
+                        Instant::now() + Duration::from_millis(350),
+                    ));
                 }
             }
             _ => {}
@@ -331,14 +407,19 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        let mut need_redraw = self.state.sync_audio_if_due(now);
         if now.duration_since(self.state.last_telemetry) >= Duration::from_secs(2) {
             self.state.refresh_telemetry();
+            need_redraw = true;
+        }
+        if need_redraw {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
         }
-        let next_tel = self.state.last_telemetry + Duration::from_secs(2);
-        event_loop.set_control_flow(ControlFlow::WaitUntil(next_tel));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(
+            Instant::now() + Duration::from_millis(350),
+        ));
     }
 }
 
@@ -351,20 +432,21 @@ fn export_snapshots(out_dir: &Path) {
     let mut renderer = Renderer::new();
     let now = Instant::now();
 
-    let shots: [(&str, View, bool); 8] = [
-        ("controls_light.png", View::Controls, false),
-        ("controls_dark.png", View::Controls, true),
-        ("display.png", View::Display, false),
-        ("sound.png", View::Sound, true),
-        ("battery.png", View::Battery, false),
-        ("hardware.png", View::Hardware, true),
-        ("today.png", View::Today, false),
-        ("wifi.png", View::Wifi, false),
+    let shots: [(&str, View, Skin, GlassTheme); 6] = [
+        ("controls_light.png", View::Controls, Skin::Horizon, GlassTheme::Daylight),
+        ("controls_dark.png", View::Controls, Skin::Horizon, GlassTheme::AlaskanAurora),
+        ("skin_classic.png", View::Controls, Skin::Classic, GlassTheme::Daylight),
+        ("skin_aurora.png", View::Controls, Skin::Aurora, GlassTheme::Midnight),
+        ("skin_deck.png", View::Controls, Skin::Deck, GlassTheme::WhiskyFire),
+        ("themes.png", View::GlassLive, Skin::Horizon, GlassTheme::RainPane),
     ];
 
-    for (file, view, dark) in shots {
-        let mut state = AppState::new(dark);
+    for (file, view, skin, theme) in shots {
+        let mut state = AppState::new(Some(theme.is_dark()));
         state.view = view;
+        state.skin = skin;
+        state.theme = theme;
+        state.dark_mode = theme.is_dark();
         state.brightness = 75.0;
         state.volume = 66.0;
         state.settle_animations();
@@ -382,8 +464,14 @@ fn main() {
         return;
     }
 
-    let dark = args.iter().any(|a| a == "--dark");
+    let force_dark = if args.iter().any(|a| a == "--dark") {
+        Some(true)
+    } else if args.iter().any(|a| a == "--light") {
+        Some(false)
+    } else {
+        None
+    };
     let event_loop = EventLoop::new().expect("Failed to create event loop");
-    let mut app = App::new(dark);
+    let mut app = App::new(force_dark);
     let _ = event_loop.run_app(&mut app);
 }

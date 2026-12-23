@@ -1,8 +1,8 @@
 [package]
 name = "glassline-control"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Ultra-lightweight Rust rebuild of the Glassline Horizon Control Center panel"
+description = "Ultra-lightweight Rust rebuild of the Glassline Horizon Control Center panel with all 4 skins, 6 themes, and real-time system sync"
 
 [dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
@@ -13,6 +13,21 @@ fontdue = "0.9"
 [target.'cfg(target_os = "linux")'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Devices_Display",
+] }
 
 [profile.release]
 opt-level = 3
