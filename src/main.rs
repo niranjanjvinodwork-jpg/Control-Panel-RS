@@ -156,9 +156,10 @@ impl App {
             HoverId::NotifBtn => self.state.set_view(View::Notifications),
             HoverId::SettingsBtn => self.state.set_view(View::GlassLive),
             HoverId::PhoneBtn => {
+                system::SystemBackend::open_phone_link();
                 self.state
                     .notifications
-                    .insert(0, ("Phone Link".into(), "Opened Phone Link".into()));
+                    .insert(0, ("Phone Link".into(), "Launched Phone Link".into()));
             }
             HoverId::SkinChoice(idx) => {
                 if let Some(skin) = Skin::ALL.get(idx) {
@@ -172,10 +173,9 @@ impl App {
             }
             HoverId::SubItem(idx) => match self.state.view {
                 View::Wifi => {
-                    let names = ["Studio", "Guest", "Office-5G"];
-                    if let Some(n) = names.get(idx) {
+                    if let Some(n) = self.state.wifi_networks.get(idx).cloned() {
                         self.state.wifi_on = true;
-                        self.state.wifi_name = (*n).into();
+                        self.state.wifi_name = n;
                         self.state.anim_wifi.set_target(1.0);
                     }
                 }
@@ -385,6 +385,9 @@ impl ApplicationHandler for App {
                                 w.request_redraw();
                             }
                         }
+                        Key::Character("s") | Key::Character("S") => {
+                            system::SystemBackend::open_system_settings();
+                        }
                         _ => {}
                     }
                 }
@@ -411,6 +414,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let mut need_redraw = self.state.sync_audio_if_due(now);
+        need_redraw |= self.state.poll_background_sync(now);
         if now.duration_since(self.state.last_telemetry) >= Duration::from_secs(2) {
             self.state.refresh_telemetry();
             need_redraw = true;
@@ -421,7 +425,7 @@ impl ApplicationHandler for App {
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(350),
+            Instant::now() + Duration::from_millis(250),
         ));
     }
 }

@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use crate::system::SystemBackend;
+use crate::system::{LiveSnapshot, LocalDateTime, SystemBackend};
 use crate::theme::{ease_horizon, GlassTheme, Skin};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,11 +110,16 @@ pub struct AppState {
     pub view_changed_at: Instant,
     pub hovered: HoverId,
 
-    // Core radios & levels
+    // Real-time synced radios & levels (NO fake hardcoded devices!)
     pub wifi_on: bool,
     pub wifi_name: String,
+    pub wifi_networks: Vec<String>,
     pub bt_on: bool,
-    pub bt_connected: usize,
+    pub bt_devices: Vec<String>,
+    pub drives: Vec<(String, String)>,
+    pub local_time: LocalDateTime,
+    pub sync_ready: bool,
+
     pub brightness: f32, // 0..100
     pub volume: f32,     // 0..100
     pub muted: bool,
@@ -140,7 +146,6 @@ pub struct AppState {
 
     // Sub-view state
     pub power_mode: PowerMode,
-    pub play_on_battery: bool,
     pub notifications: Vec<(String, String)>,
 
     // Dragging
@@ -151,9 +156,11 @@ pub struct AppState {
     pub dragging_app1: bool,
     pub dragging_app2: bool,
 
-    // Throttling for real-time sync
+    // Throttling & background live sync
     last_brightness_write: Instant,
     last_audio_sync: Instant,
+    last_full_sync: Instant,
+    sync_rx: Option<Receiver<LiveSnapshot>>,
     pub last_telemetry: Instant,
 
     // Telemetry + chart history
@@ -194,32 +201,32 @@ impl AppState {
         let mut cpu_hist = VecDeque::with_capacity(60);
         let mut mem_hist = VecDeque::with_capacity(60);
         let mut gpu_hist = VecDeque::with_capacity(60);
-        for i in 0..32 {
-            let wave = ((i as f32) * 0.45).sin() * 3.0;
-            cpu_hist.push_back((sys.telemetry.cpu_pct as f32 + wave).clamp(2.0, 98.0));
-            mem_hist.push_back((sys.telemetry.mem_pct as f32 + wave * 0.25).clamp(5.0, 98.0));
-            gpu_hist.push_back((sys.telemetry.gpu_pct as f32 + wave * 0.4).clamp(1.0, 98.0));
+        for _ in 0..24 {
+            cpu_hist.push_back(sys.telemetry.cpu_pct as f32);
+            mem_hist.push_back(sys.telemetry.mem_pct as f32);
+            gpu_hist.push_back(sys.telemetry.gpu_pct as f32);
         }
 
-        // Initialize instantly so the window opens immediately with zero blocking!
-        // Real-time audio & brightness sync kicks in asynchronously right after startup.
-        let (volume, muted) = (66.0_f32, false);
-        let brightness = 75.0_f32;
+        let local_time = SystemBackend::read_local_time();
 
-        Self {
+        let mut state = Self {
             view: View::Controls,
             skin: saved_skin,
             theme,
             open_at: now,
             view_changed_at: now,
             hovered: HoverId::None,
-            wifi_on: true,
-            wifi_name: "Home".into(),
-            bt_on: true,
-            bt_connected: 1,
-            brightness,
-            volume,
-            muted,
+            wifi_on: false,
+            wifi_name: "Checking...".into(),
+            wifi_networks: Vec::new(),
+            bt_on: false,
+            bt_devices: Vec::new(),
+            drives: Vec::new(),
+            local_time,
+            sync_ready: false,
+            brightness: 75.0,
+            volume: 50.0,
+            muted: false,
             mic_volume: 100.0,
             app_vol_media: 80.0,
             app_vol_sys: 45.0,
@@ -231,17 +238,13 @@ impl AppState {
             hotspot: false,
             night_light: false,
             live_captions: false,
-            anim_wifi: AnimVal::new(1.0, 0.18),
-            anim_bt: AnimVal::new(1.0, 0.18),
+            anim_wifi: AnimVal::new(0.0, 0.18),
+            anim_bt: AnimVal::new(0.0, 0.18),
             anim_dark: AnimVal::new(if dark_mode { 1.0 } else { 0.0 }, 0.22),
             anim_meter_b_hover: AnimVal::new(0.0, 0.18),
             anim_meter_v_hover: AnimVal::new(0.0, 0.18),
             power_mode: PowerMode::Balanced,
-            play_on_battery: true,
-            notifications: vec![
-                ("System".into(), "Real-time audio & telemetry synced".into()),
-                ("Themes".into(), "Switch all 4 skins & 6 themes in GlassLive".into()),
-            ],
+            notifications: Vec::new(),
             dragging_brightness: false,
             dragging_volume: false,
             dragging_dial: false,
@@ -250,6 +253,8 @@ impl AppState {
             dragging_app2: false,
             last_brightness_write: now - Duration::from_secs(1),
             last_audio_sync: now,
+            last_full_sync: now - Duration::from_secs(10),
+            sync_rx: None,
             last_telemetry: now,
             sys,
             cpu_hist,
@@ -257,6 +262,86 @@ impl AppState {
             gpu_hist,
             mouse_x: -1.0,
             mouse_y: -1.0,
+        };
+        state.trigger_background_sync();
+        state
+    }
+
+    /// Spawn a zero-blocking background fetch for real Wi-Fi, Bluetooth, Drives, Brightness, Audio, and Time.
+    pub fn trigger_background_sync(&mut self) {
+        if self.sync_rx.is_some() {
+            return;
+        }
+        self.last_full_sync = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        self.sync_rx = Some(rx);
+        std::thread::spawn(move || {
+            let snap = SystemBackend::collect_live_snapshot();
+            let _ = tx.send(snap);
+        });
+    }
+
+    pub fn poll_background_sync(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.sync_rx {
+            if let Ok(snap) = rx.try_recv() {
+                self.sync_rx = None;
+                self.sync_ready = true;
+                changed = true;
+
+                if let Some(t) = snap.local_time {
+                    self.local_time = t;
+                }
+                if !self.dragging_volume {
+                    if let Some((v, m)) = snap.audio {
+                        self.volume = v as f32;
+                        self.muted = m;
+                    }
+                }
+                if !self.dragging_brightness && !self.dragging_dial {
+                    if let Some(b) = snap.brightness {
+                        self.brightness = b as f32;
+                    }
+                }
+                if let Some(won) = snap.wifi_on {
+                    self.wifi_on = won;
+                    self.anim_wifi.set_target(if won { 1.0 } else { 0.0 });
+                }
+                if let Some(ssid) = snap.wifi_ssid {
+                    self.wifi_name = ssid;
+                } else {
+                    self.wifi_name = if self.wifi_on {
+                        "Not connected".into()
+                    } else {
+                        "Off".into()
+                    };
+                }
+                self.wifi_networks = snap.wifi_networks;
+
+                if let Some(bon) = snap.bt_on {
+                    self.bt_on = bon;
+                    self.anim_bt.set_target(if bon { 1.0 } else { 0.0 });
+                }
+                self.bt_devices = snap.bt_devices;
+                self.drives = snap.drives;
+            }
+        } else if now.duration_since(self.last_full_sync) >= Duration::from_secs(6) {
+            self.trigger_background_sync();
+        }
+        changed
+    }
+
+    pub fn bt_subtitle(&self) -> String {
+        if !self.sync_ready && self.bt_devices.is_empty() && !self.bt_on {
+            return "Checking...".into();
+        }
+        if !self.bt_on && self.bt_devices.is_empty() {
+            return "Off".into();
+        }
+        match self.bt_devices.len() {
+            0 => "Not connected".into(),
+            1 => "1 connected".into(),
+            n => format!("{} connected", n),
         }
     }
 
@@ -276,6 +361,10 @@ impl AppState {
             self.view = next;
             self.view_changed_at = Instant::now();
             self.hovered = HoverId::None;
+            // Trigger fresh sync whenever entering Wi-Fi, Bluetooth, Devices, or Display
+            if matches!(next, View::Wifi | View::Bluetooth | View::Devices | View::Display) {
+                self.trigger_background_sync();
+            }
         }
     }
 
@@ -322,7 +411,10 @@ impl AppState {
                     self.set_theme(GlassTheme::AlaskanAurora);
                 }
             }
-            2 => self.keep_awake = !self.keep_awake,
+            2 => {
+                self.keep_awake = !self.keep_awake;
+                SystemBackend::set_keep_awake(self.keep_awake);
+            }
             3 => {
                 self.airplane = !self.airplane;
                 if self.airplane {
@@ -336,7 +428,12 @@ impl AppState {
             }
             4 => self.hotspot = !self.hotspot,
             5 => self.night_light = !self.night_light,
-            6 => self.live_captions = !self.live_captions,
+            6 => {
+                self.live_captions = !self.live_captions;
+                if self.live_captions {
+                    SystemBackend::open_live_captions();
+                }
+            }
             _ => {}
         }
     }
@@ -384,7 +481,6 @@ impl AppState {
         SystemBackend::set_muted(self.muted);
     }
 
-    /// Real-time audio sync so external volume keys or mixer changes reflect live.
     pub fn sync_audio_if_due(&mut self, now: Instant) -> bool {
         if self.dragging_volume || now.duration_since(self.last_audio_sync) < Duration::from_millis(350) {
             return false;
@@ -403,6 +499,7 @@ impl AppState {
 
     pub fn refresh_telemetry(&mut self) {
         self.sys.refresh();
+        self.local_time = SystemBackend::read_local_time();
         self.last_telemetry = Instant::now();
         self.cpu_hist.push_back(self.sys.telemetry.cpu_pct as f32);
         self.mem_hist.push_back(self.sys.telemetry.mem_pct as f32);

@@ -413,15 +413,7 @@ impl Renderer {
             alpha,
         );
 
-        let bt_sub_str = if state.bt_on {
-            if state.bt_connected == 1 {
-                "1 connected".to_string()
-            } else {
-                format!("{} connected", state.bt_connected)
-            }
-        } else {
-            "Off".to_string()
-        };
+        let bt_sub_str = state.bt_subtitle();
         let bt_sub_color = if state.bt_on { pal.dim } else { with_alpha(pal.dim, 0.72) };
         self.draw_radio_row(
             pixmap,
@@ -1001,7 +993,7 @@ impl Renderer {
         // 2x radio cards with blue circle icons
         for (i, (icon, title, sub, on, sw_id, row_id)) in [
             (Icon::Wifi, "Wi-Fi", if state.wifi_on { state.wifi_name.as_str() } else { "Off" }, state.wifi_on, HoverId::WifiSwitch, HoverId::WifiRow),
-            (Icon::Bluetooth, "Bluetooth", if state.bt_on { "1 connected" } else { "Off" }, state.bt_on, HoverId::BtSwitch, HoverId::BtRow),
+            (Icon::Bluetooth, "Bluetooth", if state.bt_on { if state.bt_devices.is_empty() { "Not connected" } else { "Connected" } } else { "Off" }, state.bt_on, HoverId::BtSwitch, HoverId::BtRow),
         ].iter().enumerate() {
             let cx = x0 + i as f32 * (half + 14.0);
             self.fill_round_rect(pixmap, cx, y, half, 66.0, 18.0, with_alpha(pal.card_bg, alpha), scale);
@@ -1097,7 +1089,7 @@ impl Renderer {
         // Pill cards for Wi-Fi & Bluetooth
         for (i, (icon, title, sub, on, sw_id, row_id)) in [
             (Icon::Wifi, "Wi-Fi", if state.wifi_on { state.wifi_name.as_str() } else { "Off" }, state.wifi_on, HoverId::WifiSwitch, HoverId::WifiRow),
-            (Icon::Bluetooth, "Bluetooth", if state.bt_on { "1 connected" } else { "Off" }, state.bt_on, HoverId::BtSwitch, HoverId::BtRow),
+            (Icon::Bluetooth, "Bluetooth", if state.bt_on { if state.bt_devices.is_empty() { "Not connected" } else { "Connected" } } else { "Off" }, state.bt_on, HoverId::BtSwitch, HoverId::BtRow),
         ].iter().enumerate() {
             let cx = x0 + i as f32 * (half + 14.0);
             let bg = if *on { pal.card_active_bg } else { pal.card_bg };
@@ -1189,7 +1181,7 @@ impl Renderer {
         // Stacked Wi-Fi & Bluetooth cards on the left
         for (i, (icon, title, sub, on, sw_id, row_id)) in [
             (Icon::Wifi, "Wi-Fi", if state.wifi_on { state.wifi_name.as_str() } else { "Off" }, state.wifi_on, HoverId::WifiSwitch, HoverId::WifiRow),
-            (Icon::Bluetooth, "Bluetooth", if state.bt_on { "1 connected" } else { "Off" }, state.bt_on, HoverId::BtSwitch, HoverId::BtRow),
+            (Icon::Bluetooth, "Bluetooth", if state.bt_on { if state.bt_devices.is_empty() { "Not connected" } else { "Connected" } } else { "Off" }, state.bt_on, HoverId::BtSwitch, HoverId::BtRow),
         ].iter().enumerate() {
             let cy = y + i as f32 * 82.0;
             let bg = if *on { pal.card_active_bg } else { pal.card_bg };
@@ -1294,8 +1286,18 @@ impl Renderer {
         self.draw_divider(pixmap, x0, y, inner_w, pal, scale, alpha);
         y += 14.0;
 
-        self.draw_text(pixmap, if state.wifi_on { &state.wifi_name } else { "Wi-Fi is Off" }, x0, y + 2.0, 15.0, true, with_alpha(pal.ink, alpha), scale);
-        self.draw_text(pixmap, if state.wifi_on { "Connected, secured" } else { "Turn on to connect" }, x0, y + 22.0, 12.0, false, with_alpha(pal.dim, alpha), scale);
+        let wifi_title = if state.wifi_on { state.wifi_name.as_str() } else { "Wi-Fi is Off" };
+        let wifi_sub = if state.wifi_on {
+            if state.wifi_name == "Not connected" || state.wifi_name == "Checking..." {
+                "No network connected"
+            } else {
+                "Connected, secured"
+            }
+        } else {
+            "Turn on to connect"
+        };
+        self.draw_text(pixmap, wifi_title, x0, y + 2.0, 15.0, true, with_alpha(pal.ink, alpha), scale);
+        self.draw_text(pixmap, wifi_sub, x0, y + 22.0, 12.0, false, with_alpha(pal.dim, alpha), scale);
         let sw_x = x0 + inner_w - SWITCH_W;
         self.draw_switch(pixmap, sw_x, y + 10.0, state.anim_wifi.current, state.hovered == HoverId::WifiSwitch, pal, scale, alpha);
         self.hits.push(HitTarget { rect: RectF { x: sw_x - 4.0, y: y + 4.0, w: SWITCH_W + 8.0, h: 30.0 }, id: HoverId::WifiSwitch });
@@ -1307,17 +1309,26 @@ impl Renderer {
         draw_icon(pixmap, Icon::Refresh, (x0 + inner_w - 16.0) * scale, (y - 2.0) * scale, 16.0 * scale, with_alpha(pal.dim, alpha));
         y += 28.0;
 
-        for (i, (name, sub)) in [("Studio", "Saved, secured"), ("Guest", "Saved, secured"), ("Office-5G", "Secured")].iter().enumerate() {
-            let rect = RectF { x: x0 - 4.0, y, w: inner_w + 8.0, h: 48.0 };
-            if state.hovered == HoverId::SubItem(i) {
-                self.fill_round_rect(pixmap, rect.x, rect.y, rect.w, rect.h, 9.0, with_alpha(pal.hover_bg, alpha), scale);
+        if state.wifi_networks.is_empty() {
+            let msg = if state.sync_ready {
+                "No other networks detected"
+            } else {
+                "Scanning networks..."
+            };
+            self.draw_text_center(pixmap, msg, ox + PANEL_W * 0.5, y + 40.0, 13.0, false, with_alpha(pal.dim, alpha), scale);
+        } else {
+            for (i, name) in state.wifi_networks.iter().take(5).enumerate() {
+                let rect = RectF { x: x0 - 4.0, y, w: inner_w + 8.0, h: 48.0 };
+                if state.hovered == HoverId::SubItem(i) {
+                    self.fill_round_rect(pixmap, rect.x, rect.y, rect.w, rect.h, 9.0, with_alpha(pal.hover_bg, alpha), scale);
+                }
+                draw_icon(pixmap, Icon::Wifi, (x0 + 4.0) * scale, (y + 13.0) * scale, 20.0 * scale, with_alpha(pal.ink, 0.85 * alpha));
+                self.draw_text(pixmap, name, x0 + 34.0, y + 10.0, 14.0, false, with_alpha(pal.ink, alpha), scale);
+                self.draw_text(pixmap, "Available", x0 + 34.0, y + 28.0, 11.0, false, with_alpha(pal.dim, alpha), scale);
+                draw_icon(pixmap, Icon::Lock, (x0 + inner_w - 18.0) * scale, (y + 15.0) * scale, 15.0 * scale, with_alpha(pal.dim, alpha));
+                self.hits.push(HitTarget { rect, id: HoverId::SubItem(i) });
+                y += 52.0;
             }
-            draw_icon(pixmap, Icon::Wifi, (x0 + 4.0) * scale, (y + 13.0) * scale, 20.0 * scale, with_alpha(pal.ink, 0.85 * alpha));
-            self.draw_text(pixmap, name, x0 + 34.0, y + 6.0, 14.0, false, with_alpha(pal.ink, alpha), scale);
-            self.draw_text(pixmap, sub, x0 + 34.0, y + 25.0, 11.5, false, with_alpha(pal.dim, alpha), scale);
-            draw_icon(pixmap, Icon::Lock, (x0 + inner_w - 18.0) * scale, (y + 15.0) * scale, 15.0 * scale, with_alpha(pal.dim, alpha));
-            self.hits.push(HitTarget { rect, id: HoverId::SubItem(i) });
-            y += 54.0;
         }
     }
 
@@ -1328,8 +1339,16 @@ impl Renderer {
         self.draw_divider(pixmap, x0, y, inner_w, pal, scale, alpha);
         y += 14.0;
 
-        let status = if state.bt_on { "On, 1 device connected" } else { "Off" };
-        self.draw_text(pixmap, status, x0, y + 8.0, 14.0, true, with_alpha(pal.ink, alpha), scale);
+        let status = if state.bt_on {
+            match state.bt_devices.len() {
+                0 => "On · No devices connected".to_string(),
+                1 => "On · 1 device connected".to_string(),
+                n => format!("On · {} devices connected", n),
+            }
+        } else {
+            "Off".to_string()
+        };
+        self.draw_text(pixmap, &status, x0, y + 8.0, 14.0, true, with_alpha(pal.ink, alpha), scale);
         let sw_x = x0 + inner_w - SWITCH_W;
         self.draw_switch(pixmap, sw_x, y + 6.0, state.anim_bt.current, state.hovered == HoverId::BtSwitch, pal, scale, alpha);
         self.hits.push(HitTarget { rect: RectF { x: sw_x - 4.0, y, w: SWITCH_W + 8.0, h: 30.0 }, id: HoverId::BtSwitch });
@@ -1337,14 +1356,30 @@ impl Renderer {
         y += 46.0;
         self.draw_divider(pixmap, x0, y, inner_w, pal, scale, alpha);
         y += 14.0;
-        self.draw_text(pixmap, "My devices", x0, y, 12.0, true, with_alpha(pal.dim, alpha), scale);
+        self.draw_text(pixmap, "Connected devices", x0, y, 12.0, true, with_alpha(pal.dim, alpha), scale);
         y += 28.0;
 
-        self.fill_round_rect(pixmap, x0 - 2.0, y, inner_w + 4.0, 56.0, 12.0, with_alpha(pal.card_bg, alpha), scale);
-        draw_icon(pixmap, Icon::Bluetooth, (x0 + 10.0) * scale, (y + 17.0) * scale, 22.0 * scale, with_alpha(pal.active, alpha));
-        self.draw_text(pixmap, "Headphones", x0 + 42.0, y + 10.0, 14.0, true, with_alpha(pal.ink, alpha), scale);
-        self.draw_text(pixmap, "Connected · WH-1000XM5", x0 + 42.0, y + 30.0, 11.5, false, with_alpha(pal.dim, alpha), scale);
-        self.draw_text_right(pixmap, "72%", x0 + inner_w - 10.0, y + 20.0, 13.0, true, with_alpha(pal.healthy, alpha), scale);
+        if state.bt_devices.is_empty() {
+            self.fill_round_rect(pixmap, x0 - 2.0, y, inner_w + 4.0, 62.0, 12.0, with_alpha(pal.card_bg, alpha), scale);
+            self.draw_text_center(
+                pixmap,
+                if state.sync_ready { "No Bluetooth devices connected" } else { "Checking Bluetooth devices..." },
+                ox + PANEL_W * 0.5,
+                y + 23.0,
+                13.0,
+                false,
+                with_alpha(pal.dim, alpha),
+                scale,
+            );
+        } else {
+            for dev in state.bt_devices.iter().take(4) {
+                self.fill_round_rect(pixmap, x0 - 2.0, y, inner_w + 4.0, 54.0, 12.0, with_alpha(pal.card_bg, alpha), scale);
+                draw_icon(pixmap, Icon::Bluetooth, (x0 + 10.0) * scale, (y + 16.0) * scale, 22.0 * scale, with_alpha(pal.active, alpha));
+                self.draw_text(pixmap, dev, x0 + 42.0, y + 10.0, 13.5, true, with_alpha(pal.ink, alpha), scale);
+                self.draw_text(pixmap, "Connected", x0 + 42.0, y + 29.0, 11.5, false, with_alpha(pal.healthy, alpha), scale);
+                y += 62.0;
+            }
+        }
     }
 
     fn draw_display_view(&mut self, pixmap: &mut Pixmap, ox: f32, body_y: f32, state: &AppState, pal: &Palette, scale: f32, alpha: f32) {
@@ -1635,76 +1670,119 @@ impl Renderer {
         self.draw_divider(pixmap, x0, y, inner_w, pal, scale, alpha);
         y += 18.0;
 
-        self.draw_text(pixmap, "Awake · 1 device", x0, y, 12.0, true, with_alpha(pal.dim, alpha), scale);
+        let dev_hdr = match state.bt_devices.len() {
+            0 => "Connected · 0 devices".to_string(),
+            1 => "Connected · 1 device".to_string(),
+            n => format!("Connected · {} devices", n),
+        };
+        self.draw_text(pixmap, &dev_hdr, x0, y, 12.0, true, with_alpha(pal.dim, alpha), scale);
         y += 24.0;
-        self.fill_round_rect(pixmap, x0, y, inner_w, 58.0, 12.0, with_alpha(pal.card_bg, alpha), scale);
-        draw_icon(pixmap, Icon::Bluetooth, (x0 + 12.0) * scale, (y + 18.0) * scale, 22.0 * scale, with_alpha(pal.active, alpha));
-        self.draw_text(pixmap, "Headphones", x0 + 44.0, y + 11.0, 14.0, true, with_alpha(pal.ink, alpha), scale);
-        self.draw_text(pixmap, "Connected", x0 + 44.0, y + 31.0, 11.5, false, with_alpha(pal.dim, alpha), scale);
-        self.draw_text_right(pixmap, "72%", x0 + inner_w - 14.0, y + 21.0, 13.0, true, with_alpha(pal.healthy, alpha), scale);
 
-        y += 78.0;
+        if state.bt_devices.is_empty() {
+            self.fill_round_rect(pixmap, x0, y, inner_w, 56.0, 12.0, with_alpha(pal.card_bg, alpha), scale);
+            self.draw_text_center(
+                pixmap,
+                if state.sync_ready { "No devices connected" } else { "Checking connected devices..." },
+                ox + PANEL_W * 0.5,
+                y + 21.0,
+                13.0,
+                false,
+                with_alpha(pal.dim, alpha),
+                scale,
+            );
+            y += 72.0;
+        } else {
+            for dev in state.bt_devices.iter().take(3) {
+                self.fill_round_rect(pixmap, x0, y, inner_w, 54.0, 12.0, with_alpha(pal.card_bg, alpha), scale);
+                draw_icon(pixmap, Icon::Bluetooth, (x0 + 12.0) * scale, (y + 16.0) * scale, 22.0 * scale, with_alpha(pal.active, alpha));
+                self.draw_text(pixmap, dev, x0 + 44.0, y + 10.0, 13.5, true, with_alpha(pal.ink, alpha), scale);
+                self.draw_text(pixmap, "Connected", x0 + 44.0, y + 29.0, 11.5, false, with_alpha(pal.healthy, alpha), scale);
+                y += 62.0;
+            }
+            y += 10.0;
+        }
+
         self.draw_text(pixmap, "Drives", x0, y, 12.0, true, with_alpha(pal.dim, alpha), scale);
         y += 24.0;
-        self.fill_round_rect(pixmap, x0, y, inner_w, 58.0, 12.0, with_alpha(pal.card_bg, alpha), scale);
-        draw_icon(pixmap, Icon::Drives, (x0 + 12.0) * scale, (y + 18.0) * scale, 22.0 * scale, with_alpha(pal.ink, alpha));
-        self.draw_text(pixmap, "System Drive", x0 + 44.0, y + 11.0, 14.0, true, with_alpha(pal.ink, alpha), scale);
-        self.draw_text(pixmap, "Healthy · SSD", x0 + 44.0, y + 31.0, 11.5, false, with_alpha(pal.healthy, alpha), scale);
+        if state.drives.is_empty() {
+            self.fill_round_rect(pixmap, x0, y, inner_w, 56.0, 12.0, with_alpha(pal.card_bg, alpha), scale);
+            self.draw_text_center(
+                pixmap,
+                if state.sync_ready { "No drives reported" } else { "Reading drives..." },
+                ox + PANEL_W * 0.5,
+                y + 21.0,
+                13.0,
+                false,
+                with_alpha(pal.dim, alpha),
+                scale,
+            );
+        } else {
+            for (name, desc) in state.drives.iter().take(3) {
+                self.fill_round_rect(pixmap, x0, y, inner_w, 54.0, 12.0, with_alpha(pal.card_bg, alpha), scale);
+                draw_icon(pixmap, Icon::Drives, (x0 + 12.0) * scale, (y + 16.0) * scale, 22.0 * scale, with_alpha(pal.ink, alpha));
+                self.draw_text(pixmap, name, x0 + 44.0, y + 10.0, 13.5, true, with_alpha(pal.ink, alpha), scale);
+                self.draw_text(pixmap, desc, x0 + 44.0, y + 29.0, 11.5, false, with_alpha(pal.healthy, alpha), scale);
+                y += 62.0;
+            }
+        }
     }
 
-    fn draw_today_view(&mut self, pixmap: &mut Pixmap, ox: f32, body_y: f32, _state: &AppState, pal: &Palette, scale: f32, alpha: f32) {
+    fn draw_today_view(&mut self, pixmap: &mut Pixmap, ox: f32, body_y: f32, state: &AppState, pal: &Palette, scale: f32, alpha: f32) {
         let x0 = ox + BODY_PAD_X;
         let inner_w = PANEL_W - BODY_PAD_X * 2.0;
         let mut y = body_y + 14.0;
 
-        self.draw_text(pixmap, "WEDNESDAY", x0, y, 11.5, true, with_alpha(pal.active, alpha), scale);
-        self.draw_text(pixmap, "December 23, 2026", x0, y + 18.0, 22.0, true, with_alpha(pal.ink, alpha), scale);
-        y += 56.0;
+        let lt = state.local_time;
+        let weekdays = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"];
+        let months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        let wname = weekdays.get(lt.weekday as usize).copied().unwrap_or("TODAY");
+        let mname = months.get(lt.month.saturating_sub(1) as usize).copied().unwrap_or("December");
 
-        // World clocks
-        let half = (inner_w - 12.0) * 0.5;
-        for (i, (city, tz, time)) in [("New York", "-5:00", "02:53"), ("Tokyo", "+9:00", "16:53")].iter().enumerate() {
-            let cx = x0 + i as f32 * (half + 12.0);
-            self.fill_round_rect(pixmap, cx, y, half, 58.0, 12.0, with_alpha(pal.card_bg, alpha), scale);
-            self.draw_text(pixmap, city, cx + 12.0, y + 10.0, 12.5, true, with_alpha(pal.ink, alpha), scale);
-            self.draw_text(pixmap, tz, cx + 12.0, y + 30.0, 11.0, false, with_alpha(pal.dim, alpha), scale);
-            self.draw_text_right(pixmap, time, cx + half - 12.0, y + 20.0, 18.0, false, with_alpha(pal.ink, alpha), scale);
-        }
-        y += 74.0;
+        self.draw_text(pixmap, wname, x0, y, 11.5, true, with_alpha(pal.active, alpha), scale);
+        self.draw_text(pixmap, &format!("{} {}, {}", mname, lt.day, lt.year), x0, y + 18.0, 22.0, true, with_alpha(pal.ink, alpha), scale);
+        self.draw_text_right(pixmap, &format!("{:02}:{:02}", lt.hour, lt.minute), x0 + inner_w, y + 16.0, 26.0, false, with_alpha(pal.ink, alpha), scale);
+        y += 60.0;
 
-        // Mini calendar grid
+        self.draw_divider(pixmap, x0, y, inner_w, pal, scale, alpha);
+        y += 18.0;
+
+        // Live calendar grid for current month
         let days = ["M", "T", "W", "T", "F", "S", "S"];
         let cw = inner_w / 7.0;
         for (i, d) in days.iter().enumerate() {
             self.draw_text_center(pixmap, d, x0 + i as f32 * cw + cw * 0.5, y, 11.0, true, with_alpha(pal.dim, alpha), scale);
         }
-        y += 22.0;
-        // Dec 2026 starts on Tuesday (index 1)
-        for day in 1..=31 {
-            let slot = day as usize;
+        y += 24.0;
+        let days_in_month = match lt.month {
+            2 => if (lt.year % 4 == 0 && lt.year % 100 != 0) || lt.year % 400 == 0 { 29 } else { 28 },
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        // Compute weekday of day 1 from today's weekday
+        let first_wd = ((lt.weekday as i32) - ((lt.day as i32 - 1) % 7) + 7) % 7;
+        for day in 1..=days_in_month {
+            let slot = (first_wd + day as i32 - 1) as usize;
             let col = slot % 7;
             let row = slot / 7;
             let dx = x0 + col as f32 * cw + cw * 0.5;
-            let dy = y + row as f32 * 28.0;
-            let is_today = day == 23;
+            let dy = y + row as f32 * 32.0;
+            let is_today = day == lt.day;
             if is_today {
-                self.fill_round_rect(pixmap, dx - 12.0, dy - 4.0, 24.0, 24.0, 12.0, with_alpha(pal.switch_on, alpha), scale);
+                self.fill_round_rect(pixmap, dx - 13.0, dy - 5.0, 26.0, 26.0, 13.0, with_alpha(pal.switch_on, alpha), scale);
             }
             let tc = if is_today { pal.switch_knob } else { pal.ink };
-            self.draw_text_center(pixmap, &day.to_string(), dx, dy + 2.0, 12.0, is_today, with_alpha(tc, alpha), scale);
+            self.draw_text_center(pixmap, &day.to_string(), dx, dy + 2.0, 12.5, is_today, with_alpha(tc, alpha), scale);
         }
-        y += 154.0;
+        y += 186.0;
 
         self.draw_divider(pixmap, x0, y, inner_w, pal, scale, alpha);
-        y += 14.0;
-        self.draw_text(pixmap, "Agenda", x0, y, 12.0, true, with_alpha(pal.dim, alpha), scale);
-        y += 22.0;
-        for (t, ev) in [("10:00", "Design review"), ("14:30", "Rust control panel build")] {
-            self.fill_round_rect(pixmap, x0, y, 3.5, 28.0, 2.0, with_alpha(pal.active, alpha), scale);
-            self.draw_text(pixmap, ev, x0 + 12.0, y + 2.0, 13.0, false, with_alpha(pal.ink, alpha), scale);
-            self.draw_text(pixmap, t, x0 + 12.0, y + 17.0, 11.0, false, with_alpha(pal.dim, alpha), scale);
-            y += 38.0;
-        }
+        y += 16.0;
+        self.draw_text(pixmap, "System Status", x0, y, 12.0, true, with_alpha(pal.dim, alpha), scale);
+        y += 26.0;
+        let t = &state.sys.telemetry;
+        self.fill_round_rect(pixmap, x0, y, inner_w, 56.0, 12.0, with_alpha(pal.card_bg, alpha), scale);
+        self.draw_text(pixmap, &format!("Battery {}% · {}", t.battery_pct, if t.battery_charging { "Charging" } else { "On battery" }), x0 + 14.0, y + 10.0, 13.0, true, with_alpha(pal.ink, alpha), scale);
+        self.draw_text(pixmap, &format!("CPU {}% · RAM {:.1}/{:.1} GB", t.cpu_pct, t.mem_used_gb, t.mem_total_gb), x0 + 14.0, y + 30.0, 11.5, false, with_alpha(pal.dim, alpha), scale);
     }
 
     fn draw_glasslive_view(&mut self, pixmap: &mut Pixmap, ox: f32, body_y: f32, state: &AppState, pal: &Palette, scale: f32, alpha: f32) {

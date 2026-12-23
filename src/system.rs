@@ -19,17 +19,54 @@ pub struct Telemetry {
 impl Default for Telemetry {
     fn default() -> Self {
         Self {
-            battery_pct: 78,
-            battery_charging: true,
-            battery_health: 96,
-            cpu_pct: 10,
-            mem_used_gb: 3.3,
-            mem_total_gb: 6.0,
-            mem_pct: 55,
-            gpu_pct: 4,
+            battery_pct: 100,
+            battery_charging: false,
+            battery_health: 100,
+            cpu_pct: 0,
+            mem_used_gb: 0.0,
+            mem_total_gb: 0.0,
+            mem_pct: 0,
+            gpu_pct: 0,
             cpu_name: "Processor".into(),
             gpu_name: "Graphics".into(),
             cpu_cores: 4,
+        }
+    }
+}
+
+/// Background-fetched real system state (zero UI blocking).
+#[derive(Clone, Debug, Default)]
+pub struct LiveSnapshot {
+    pub wifi_on: Option<bool>,
+    pub wifi_ssid: Option<String>,
+    pub wifi_networks: Vec<String>,
+    pub bt_on: Option<bool>,
+    pub bt_devices: Vec<String>,
+    pub drives: Vec<(String, String)>,
+    pub brightness: Option<u8>,
+    pub audio: Option<(u8, bool)>,
+    pub local_time: Option<LocalDateTime>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LocalDateTime {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub weekday: u32, // 0 = Monday .. 6 = Sunday
+    pub hour: u32,
+    pub minute: u32,
+}
+
+impl Default for LocalDateTime {
+    fn default() -> Self {
+        Self {
+            year: 2026,
+            month: 12,
+            day: 23,
+            weekday: 2,
+            hour: 12,
+            minute: 0,
         }
     }
 }
@@ -91,6 +128,43 @@ impl SystemBackend {
                 }
             }
         }
+    }
+
+    /// Fetch exact local system date & time (no chrono dependency needed).
+    pub fn read_local_time() -> LocalDateTime {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            use windows::Win32::System::SystemInformation::GetLocalTime;
+            let st = GetLocalTime();
+            // Windows wDayOfWeek: 0=Sun..6=Sat -> convert to 0=Mon..6=Sun
+            let wd = (st.wDayOfWeek as u32 + 6) % 7;
+            return LocalDateTime {
+                year: st.wYear as i32,
+                month: st.wMonth as u32,
+                day: st.wDay as u32,
+                weekday: wd,
+                hour: st.wHour as u32,
+                minute: st.wMinute as u32,
+            };
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(out) = Command::new("date").arg("+%Y %m %d %u %H %M").output() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                let parts: Vec<u32> = s.split_whitespace().filter_map(|p| p.parse().ok()).collect();
+                if parts.len() == 6 {
+                    return LocalDateTime {
+                        year: parts[0] as i32,
+                        month: parts[1],
+                        day: parts[2],
+                        weekday: parts[3].saturating_sub(1),
+                        hour: parts[4],
+                        minute: parts[5],
+                    };
+                }
+            }
+        }
+        LocalDateTime::default()
     }
 
     /// Refresh CPU, memory, battery, and GPU telemetry using fast native OS APIs.
@@ -226,11 +300,100 @@ impl SystemBackend {
         }
     }
 
-    /// Read current master audio volume (0..100) and mute state in a safe thread.
+    /// Collect all live Wi-Fi, Bluetooth, Drives, Brightness, Audio, and Time data on a background thread.
+    pub fn collect_live_snapshot() -> LiveSnapshot {
+        let mut snap = LiveSnapshot::default();
+        snap.local_time = Some(Self::read_local_time());
+        snap.audio = Self::read_audio();
+        snap.brightness = Self::read_brightness();
+
+        #[cfg(target_os = "linux")]
+        {
+            // Wi-Fi SSID & state
+            if let Ok(out) = Command::new("nmcli").args(["radio", "wifi"]).output() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+                if s == "enabled" || s == "disabled" {
+                    snap.wifi_on = Some(s == "enabled");
+                }
+            }
+            if let Ok(out) = Command::new("nmcli")
+                .args(["-t", "-f", "active,ssid", "dev", "wifi"])
+                .output()
+            {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut nets = Vec::new();
+                for line in text.lines() {
+                    if let Some((active, ssid)) = line.split_once(':') {
+                        let ssid = ssid.trim();
+                        if ssid.is_empty() {
+                            continue;
+                        }
+                        if active == "yes" {
+                            snap.wifi_ssid = Some(ssid.to_string());
+                        } else if !nets.contains(&ssid.to_string()) && nets.len() < 6 {
+                            nets.push(ssid.to_string());
+                        }
+                    }
+                }
+                snap.wifi_networks = nets;
+            }
+
+            // Bluetooth connected devices (EMPTY when none connected!)
+            if let Ok(out) = Command::new("bluetoothctl").args(["show"]).output() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                if s.contains("Powered: yes") {
+                    snap.bt_on = Some(true);
+                } else if s.contains("Powered: no") {
+                    snap.bt_on = Some(false);
+                }
+            }
+            if let Ok(out) = Command::new("bluetoothctl").args(["devices", "Connected"]).output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    // Format: "Device AA:BB:CC:DD:EE:FF Device Name"
+                    if let Some(rest) = line.strip_prefix("Device ") {
+                        if let Some((_, name)) = rest.split_once(' ') {
+                            let n = name.trim();
+                            if !n.is_empty() {
+                                snap.bt_devices.push(n.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Drives via df
+            if let Ok(out) = Command::new("df").args(["-h", "/"]).output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(line) = text.lines().nth(1) {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if cols.len() >= 4 {
+                        snap.drives.push(("Root (/)".into(), format!("{} free of {}", cols[3], cols[1])));
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let (wifi_on, ssid, nets) = win_queries::read_wifi();
+            snap.wifi_on = wifi_on;
+            snap.wifi_ssid = ssid;
+            snap.wifi_networks = nets;
+
+            let (bt_on, bt_devs) = win_queries::read_bluetooth();
+            snap.bt_on = bt_on;
+            snap.bt_devices = bt_devs;
+
+            snap.drives = win_queries::read_drives();
+        }
+
+        snap
+    }
+
     pub fn read_audio() -> Option<(u8, bool)> {
         #[cfg(target_os = "windows")]
         {
-            // Spawn on a fresh MTA worker thread so we NEVER collide with winit's STA UI thread COM mode
             std::thread::spawn(|| unsafe { win_audio::get_volume_and_mute() })
                 .join()
                 .ok()
@@ -251,7 +414,6 @@ impl SystemBackend {
         None
     }
 
-    /// Read current screen brightness (0..100) without blocking UI startup.
     pub fn read_brightness() -> Option<u8> {
         #[cfg(target_os = "linux")]
         {
@@ -262,7 +424,7 @@ impl SystemBackend {
         }
         #[cfg(target_os = "windows")]
         {
-            win_brightness::get_brightness()
+            win_queries::get_brightness()
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         None
@@ -321,7 +483,7 @@ impl SystemBackend {
         {
             let val = pct.clamp(5, 100);
             std::thread::spawn(move || {
-                win_brightness::set_brightness(val);
+                win_queries::set_brightness(val);
             });
         }
         #[cfg(target_os = "linux")]
@@ -335,7 +497,28 @@ impl SystemBackend {
         let _ = pct;
     }
 
+    pub fn set_keep_awake(on: bool) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            use windows::Win32::System::Power::{
+                SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+            };
+            let flags = if on {
+                ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+            } else {
+                ES_CONTINUOUS
+            };
+            let _ = SetThreadExecutionState(flags);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = on;
+    }
+
     pub fn set_wifi(enabled: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            std::thread::spawn(move || win_queries::set_wifi(enabled));
+        }
         #[cfg(target_os = "linux")]
         {
             let mode = if enabled { "on" } else { "off" };
@@ -343,11 +526,15 @@ impl SystemBackend {
                 let _ = Command::new("nmcli").args(["radio", "wifi", mode]).output();
             });
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = enabled;
     }
 
     pub fn set_bluetooth(enabled: bool) {
+        #[cfg(target_os = "windows")]
+        {
+            std::thread::spawn(move || win_queries::set_bluetooth(enabled));
+        }
         #[cfg(target_os = "linux")]
         {
             let mode = if enabled { "on" } else { "off" };
@@ -355,8 +542,46 @@ impl SystemBackend {
                 let _ = Command::new("bluetoothctl").args(["power", mode]).output();
             });
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = enabled;
+    }
+
+    pub fn open_live_captions() {
+        #[cfg(target_os = "windows")]
+        {
+            std::thread::spawn(|| {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("LiveCaptions.exe")
+                    .creation_flags(0x0800_0000)
+                    .spawn();
+            });
+        }
+    }
+
+    pub fn open_phone_link() {
+        #[cfg(target_os = "windows")]
+        {
+            std::thread::spawn(|| {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("cmd")
+                    .creation_flags(0x0800_0000)
+                    .args(["/C", "start", "", "ms-phone:"])
+                    .spawn();
+            });
+        }
+    }
+
+    pub fn open_system_settings() {
+        #[cfg(target_os = "windows")]
+        {
+            std::thread::spawn(|| {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("cmd")
+                    .creation_flags(0x0800_0000)
+                    .args(["/C", "start", "", "ms-settings:"])
+                    .spawn();
+            });
+        }
     }
 }
 
@@ -396,25 +621,24 @@ mod win_audio {
 }
 
 #[cfg(target_os = "windows")]
-mod win_brightness {
+mod win_queries {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    pub fn get_brightness() -> Option<u8> {
+    fn run_ps(script: &str) -> Option<String> {
         let out = Command::new("powershell")
             .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1).CurrentBrightness",
-            ])
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .output()
             .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        text.trim().parse::<u8>().ok().map(|v| v.min(100))
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    pub fn get_brightness() -> Option<u8> {
+        let txt = run_ps("(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1).CurrentBrightness")?;
+        txt.trim().parse::<u8>().ok().map(|v| v.min(100))
     }
 
     pub fn set_brightness(pct: u8) {
@@ -422,14 +646,131 @@ mod win_brightness {
             "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | Select-Object -First 1; if ($m) {{ Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{ Brightness = [byte]{}; Timeout = [uint32]1 }} | Out-Null }}",
             pct.clamp(5, 100)
         );
-        let _ = Command::new("powershell")
+        let _ = run_ps(&cmd);
+    }
+
+    pub fn read_wifi() -> (Option<bool>, Option<String>, Vec<String>) {
+        let mut wifi_on = None;
+        let mut ssid = None;
+        let mut nets = Vec::new();
+
+        if let Ok(out) = Command::new("netsh")
             .creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+            .args(["wlan", "show", "interfaces"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let l = line.trim();
+                if let Some(rest) = l.strip_prefix("State") {
+                    if let Some((_, val)) = rest.split_once(':') {
+                        let v = val.trim().to_ascii_lowercase();
+                        if v.contains("connected") && !v.contains("disconnected") {
+                            wifi_on = Some(true);
+                        }
+                    }
+                } else if l.starts_with("SSID") && !l.starts_with("BSSID") {
+                    if let Some((_, val)) = l.split_once(':') {
+                        let name = val.trim();
+                        if !name.is_empty() {
+                            ssid = Some(name.to_string());
+                            wifi_on = Some(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(out) = Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["wlan", "show", "networks"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let l = line.trim();
+                if l.starts_with("SSID ") {
+                    if let Some((_, val)) = l.split_once(':') {
+                        let name = val.trim();
+                        if !name.is_empty()
+                            && Some(name) != ssid.as_deref()
+                            && !nets.contains(&name.to_string())
+                            && nets.len() < 5
+                        {
+                            nets.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        (wifi_on, ssid, nets)
+    }
+
+    pub fn read_bluetooth() -> (Option<bool>, Vec<String>) {
+        // Real query: only devices that are actively connected (empty when none connected!)
+        let script = r#"
+$devs = Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' -and $_.FriendlyName -notmatch 'Radio|Enumerator|Adapter|LE Enumerator|Transport|Service|Profile|RFCOMM' }
+$radio = Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match 'Radio|Bluetooth Adapter' } | Select-Object -First 1
+if ($radio) { Write-Output ("RADIO:" + $radio.Status) }
+foreach ($d in $devs) { Write-Output ("DEV:" + $d.FriendlyName) }
+"#;
+        let mut bt_on = None;
+        let mut devices = Vec::new();
+        if let Some(txt) = run_ps(script) {
+            for line in txt.lines() {
+                let l = line.trim();
+                if let Some(st) = l.strip_prefix("RADIO:") {
+                    bt_on = Some(st.eq_ignore_ascii_case("OK"));
+                } else if let Some(name) = l.strip_prefix("DEV:") {
+                    let n = name.trim();
+                    if !n.is_empty() && !devices.contains(&n.to_string()) {
+                        devices.push(n.to_string());
+                    }
+                }
+            }
+        }
+        (bt_on, devices)
+    }
+
+    pub fn read_drives() -> Vec<(String, String)> {
+        let script = r#"
+Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Used -ne $null -and $_.Free -ne $null } | ForEach-Object {
+  $free = [math]::Round($_.Free / 1GB, 0)
+  $tot = [math]::Round(($_.Used + $_.Free) / 1GB, 0)
+  if ($tot -gt 0) { Write-Output ("{0}:|{1} GB free of {2} GB" -f $_.Name, $free, $tot) }
+}
+"#;
+        let mut out = Vec::new();
+        if let Some(txt) = run_ps(script) {
+            for line in txt.lines() {
+                if let Some((name, desc)) = line.trim().split_once('|') {
+                    out.push((name.to_string(), desc.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn set_wifi(enabled: bool) {
+        let action = if enabled { "enabled" } else { "disabled" };
+        let _ = Command::new("netsh")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["interface", "set", "interface", "Wi-Fi", action])
             .output();
+    }
+
+    pub fn set_bluetooth(enabled: bool) {
+        let verb = if enabled { "Enable-PnpDevice" } else { "Disable-PnpDevice" };
+        let script = format!(
+            "Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | Where-Object {{ $_.FriendlyName -match 'Radio|Adapter' }} | {} -Confirm:$false -ErrorAction SilentlyContinue",
+            verb
+        );
+        let _ = run_ps(&script);
     }
 }
 
-/// Anchor panel to bottom-right right above the Windows taskbar with safe rounded corners.
+/// Anchor panel to bottom-right right above the Windows taskbar with exact rounded corners.
 #[cfg(target_os = "windows")]
 pub fn configure_windows_panel(hwnd_raw: isize, width_px: i32, height_px: i32, radius_px: i32) {
     if width_px <= 0 || height_px <= 0 {
@@ -472,7 +813,8 @@ pub fn configure_windows_panel(hwnd_raw: isize, width_px: i32, height_px: i32, r
             std::mem::size_of_val(&pref) as u32,
         );
         if radius_px > 0 {
-            let rgn = CreateRoundRectRgn(0, 0, width_px + 1, height_px + 1, radius_px * 2, radius_px * 2);
+            // Exact width/height prevents the 1px white clipping strip on the right edge
+            let rgn = CreateRoundRectRgn(0, 0, width_px, height_px, radius_px * 2, radius_px * 2);
             let _ = SetWindowRgn(hwnd, rgn, true);
         }
     }
