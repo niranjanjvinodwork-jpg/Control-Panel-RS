@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 #[derive(Clone, Debug)]
@@ -166,48 +167,73 @@ impl SystemBackend {
     }
 
     pub fn set_volume(pct: u8) {
-        let pct_str = format!("{}%", pct.min(100));
-        std::thread::spawn(move || {
-            let _ = Command::new("wpctl")
-                .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{:.2}", pct as f32 / 100.0)])
-                .output();
-            let _ = Command::new("pactl")
-                .args(["set-sink-volume", "@DEFAULT_SINK@", &pct_str])
-                .output();
-        });
+        #[cfg(target_os = "linux")]
+        {
+            let pct_str = format!("{}%", pct.min(100));
+            std::thread::spawn(move || {
+                let _ = Command::new("wpctl")
+                    .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{:.2}", pct as f32 / 100.0)])
+                    .output();
+                let _ = Command::new("pactl")
+                    .args(["set-sink-volume", "@DEFAULT_SINK@", &pct_str])
+                    .output();
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = pct;
     }
 
     pub fn set_muted(muted: bool) {
-        let wp = if muted { "1" } else { "0" };
-        let pa = if muted { "1" } else { "0" };
-        std::thread::spawn(move || {
-            let _ = Command::new("wpctl")
-                .args(["set-mute", "@DEFAULT_AUDIO_SINK@", wp])
-                .output();
-            let _ = Command::new("pactl")
-                .args(["set-sink-mute", "@DEFAULT_SINK@", pa])
-                .output();
-        });
+        #[cfg(target_os = "linux")]
+        {
+            let wp = if muted { "1" } else { "0" };
+            let pa = if muted { "1" } else { "0" };
+            std::thread::spawn(move || {
+                let _ = Command::new("wpctl")
+                    .args(["set-mute", "@DEFAULT_AUDIO_SINK@", wp])
+                    .output();
+                let _ = Command::new("pactl")
+                    .args(["set-sink-mute", "@DEFAULT_SINK@", pa])
+                    .output();
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = muted;
     }
 
     pub fn set_brightness(pct: u8) {
-        let pct_str = format!("{}%", pct.clamp(5, 100));
-        std::thread::spawn(move || {
-            let _ = Command::new("brightnessctl").args(["set", &pct_str]).output();
-        });
+        #[cfg(target_os = "linux")]
+        {
+            let pct_str = format!("{}%", pct.clamp(5, 100));
+            std::thread::spawn(move || {
+                let _ = Command::new("brightnessctl").args(["set", &pct_str]).output();
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = pct;
     }
 
     pub fn set_wifi(enabled: bool) {
-        let mode = if enabled { "on" } else { "off" };
-        std::thread::spawn(move || {
-            let _ = Command::new("nmcli").args(["radio", "wifi", mode]).output();
-        });
+        #[cfg(target_os = "linux")]
+        {
+            let mode = if enabled { "on" } else { "off" };
+            std::thread::spawn(move || {
+                let _ = Command::new("nmcli").args(["radio", "wifi", mode]).output();
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = enabled;
     }
 
     pub fn set_bluetooth(enabled: bool) {
-        let mode = if enabled { "on" } else { "off" };
-        std::thread::spawn(move || {
-            let _ = Command::new("bluetoothctl").args(["power", mode]).output();
-        });
+        #[cfg(target_os = "linux")]
+        {
+            let mode = if enabled { "on" } else { "off" };
+            std::thread::spawn(move || {
+                let _ = Command::new("bluetoothctl").args(["power", mode]).output();
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = enabled;
     }
 }

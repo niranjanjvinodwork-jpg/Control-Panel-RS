@@ -21,7 +21,16 @@ Ultra-lightweight pure-Rust rebuild of the **Glassline Horizon Control Center** 
 | :---: | :---: | :---: | :---: |
 | ![Light](snapshots/controls_light.png) | ![Dark](snapshots/controls_dark.png) | ![Display](snapshots/display.png) | ![Sound](snapshots/sound.png) |
 
-## Build & Run
+## Download & Install
+
+Pre-built binaries are built automatically by GitHub Actions for **Windows (`.exe`)** and **Linux**:
+
+1. Open the [**Releases**](https://github.com/niranjanjvinodwork-jpg/Control-Panel-RS/releases) page (or the **Actions** tab → latest `Build & Release` run → **Artifacts**).
+2. Download:
+   - **Windows:** `control-panel-rs-windows-x86_64.exe` — double-click to run (no installer needed).
+   - **Linux:** `control-panel-rs-linux-x86_64` — run `chmod +x control-panel-rs-linux-x86_64 && ./control-panel-rs-linux-x86_64`.
+
+## Build from Source
 
 ```bash
 cargo build --release
